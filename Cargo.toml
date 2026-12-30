@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["worldgen", "game", "server"]
+exclude = ["preview"]
+
+# Map generation is heavy math, so optimize it even in everyday debug builds.
+[profile.dev.package.worldgen]
+opt-level = 3
+
+[profile.release]
+lto = true
