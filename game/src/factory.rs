@@ -14,11 +14,11 @@ pub const NOTHING: u8 = 255;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind { Belt, Splitter, Buffer, Outlet, Inlet, Drill, Smelter, Assembler, Lever, Sensor, Clock, And, Or, Xor, Not, Toggle, Lamp }
+pub enum Kind { Belt, Splitter, Buffer, Outlet, Inlet, Drill, Smelter, Assembler, Tank, Lever, Sensor, Clock, And, Or, Xor, Not, Toggle, Lamp }
 use Kind::*;
 
 impl Kind {
-    pub const ALL: [Kind; 17] = [Belt, Splitter, Buffer, Outlet, Inlet, Drill, Smelter, Assembler, Lever, Sensor, Clock, And, Or, Xor, Not, Toggle, Lamp];
+    pub const ALL: [Kind; 18] = [Belt, Splitter, Buffer, Outlet, Inlet, Drill, Smelter, Assembler, Tank, Lever, Sensor, Clock, And, Or, Xor, Not, Toggle, Lamp];
     /// Sends a signal down its wires.
     pub fn signals(self) -> bool { matches!(self, Lever | Sensor | Clock | And | Or | Xor | Not | Toggle) }
     /// Can have a wire coming in. For things that aren't logic, the wire turns them on and off.
@@ -38,6 +38,8 @@ pub struct Choice {
     pub sides: [u8; 3],
     /// Sensor: how much a buffer must hold. Clock: ticks per half beat. Switch: 1 for on.
     pub n: u32,
+    /// Inventory tank: what to send out, in turn. Each is an item and how many.
+    pub send: [(u8, u8); 4],
 }
 
 fn is_one(n: &i32) -> bool { *n == 1 }
@@ -116,6 +118,18 @@ impl Thing {
             listens_to: vec![], arrived: 0, came: 4, last_from: None, sent: 0,
         }
     }
+    /// Inventory tank: takes out the next item on its list. It waits for one that has run
+    /// out instead of skipping it, so a mixed belt always keeps the amounts asked for.
+    fn organize(&mut self, store: &mut Storage) {
+        for _ in 0..=self.choice.send.len() {
+            let (item, n) = self.choice.send[self.turn as usize % 4];
+            if item != 0 && self.progress < n as u32 {
+                if store.pay(&Cost::from([(item, 1)]), 1).is_ok() { self.out = (item, 1); self.progress += 1; }
+                return;
+            }
+            (self.turn, self.progress) = ((self.turn + 1) % 4, 0);
+        }
+    }
     pub fn tiles(&self) -> impl Iterator<Item = (i32, i32)> {
         let (x, y, s) = (self.x, self.y, self.size);
         (0..s * s).map(move |n| (x + n % s, y + n / s))
@@ -129,6 +143,17 @@ impl Thing {
             2 => (self.x - 1, self.y + m),
             _ => (self.x + m, self.y - 1),
         }
+    }
+    /// Its own tile in the middle of one side, where items pass in or out.
+    fn door(&self, side: u8) -> (i32, i32) {
+        let (x, y) = self.next_to(side);
+        match side % 4 { 0 => (x - 1, y), 1 => (x, y - 1), 2 => (x + 1, y), _ => (x, y + 1) }
+    }
+    /// Does it take items moving this way, onto this tile? Machines have one way in,
+    /// opposite their way out. The inventory tank has one on each of its other three sides.
+    fn takes(&self, way: u8, at: (i32, i32)) -> bool {
+        let side_fits = match self.kind { Buffer | Smelter | Assembler => way == self.r, Tank => (way + 2) % 4 != self.r, _ => true };
+        side_fits && self.door(way + 2) == at
     }
     /// Its changing state in one byte, for drawing. Belts: the item, and which way
     /// it just moved (4 for not at all). Buffers: how full. Others: on or off.
@@ -193,8 +218,8 @@ impl Factory {
         self.at.clear();
         self.by_id.clear();
         for (i, t) in self.things.iter_mut().enumerate() {
-            // Saves from before sizes were kept: drills and smelters were 2 across.
-            if t.size == 0 { t.size = if matches!(t.kind, Drill | Smelter) { 2 } else { rules.building(t.kind).size }; }
+            // Saves from before sizes were kept: these were 2 across.
+            if t.size == 0 { t.size = if matches!(t.kind, Drill | Smelter | Buffer) { 2 } else { rules.building(t.kind).size }; }
             t.feeders.clear();
             t.listens_to.clear();
             t.last_from = None;
@@ -206,7 +231,7 @@ impl Factory {
             let t = &self.things[i];
             let look = |side: u8| self.at.get(&t.next_to(side)).copied();
             let outs = match t.kind {
-                Belt | Buffer | Outlet | Drill | Smelter | Assembler | Sensor => [look(t.r), None, None],
+                Belt | Buffer | Outlet | Drill | Smelter | Assembler | Tank | Sensor => [look(t.r), None, None],
                 Splitter => [look(t.r + 3), look(t.r), look(t.r + 1)],
                 _ => [None; 3],
             };
@@ -289,11 +314,15 @@ impl Factory {
 
     fn work(&mut self, rules: &Rules, store: &mut Storage) {
         for i in 0..self.things.len() {
-            if !matches!(self.things[i].kind, Outlet | Smelter | Assembler) || !self.runs(i) { continue; }
+            if !matches!(self.things[i].kind, Outlet | Smelter | Assembler | Tank) || !self.runs(i) { continue; }
             let t = &mut self.things[i];
             if t.kind == Outlet {
                 let item = t.choice.item;
                 if t.out.1 == 0 && item != 0 && store.pay(&Cost::from([(item, 1)]), 1).is_ok() { t.out = (item, 1); }
+                continue;
+            }
+            if t.kind == Tank {
+                if t.out.1 == 0 { t.organize(store); }
                 continue;
             }
             let Some(recipe) = rules.recipe(t.choice.recipe) else { continue };
@@ -326,7 +355,7 @@ impl Factory {
         let t = &self.things[i];
         let item = match t.kind {
             Belt | Splitter if t.held != 0 && t.arrived < step => t.held,
-            Buffer | Outlet | Drill | Smelter | Assembler if t.out.1 > 0 => t.out.0,
+            Buffer | Outlet | Drill | Smelter | Assembler | Tank if t.out.1 > 0 => t.out.0,
             _ => return,
         };
         if !self.runs(i) { return; }
@@ -352,6 +381,7 @@ impl Factory {
     fn outs_accept(&mut self, i: usize, side: usize, item: u8, way: u8, step: u64, rules: &Rules, store: &mut Storage) -> bool {
         let Some(o) = self.things[i].outs[side] else { return false };
         let to = &self.things[o];
+        if !to.takes(way, self.things[i].next_to(way)) { return false; }
         match to.kind {
             Belt | Splitter => {
                 if to.held != 0 { return false; }
@@ -363,7 +393,7 @@ impl Factory {
                 (to.held, to.arrived, to.came, to.last_from) = (item, step, way, Some(i));
             }
             Buffer => {
-                if to.outs[0] == Some(i) || to.out.1 >= BUFFER_HOLDS || (to.out.1 > 0 && to.out.0 != item) { return false; }
+                if to.out.1 >= BUFFER_HOLDS || (to.out.1 > 0 && to.out.0 != item) { return false; }
                 let to = &mut self.things[o];
                 to.out = (item, to.out.1 + 1);
             }
@@ -376,7 +406,7 @@ impl Factory {
                     None => to.stock.push((item, 1)),
                 }
             }
-            Inlet => {
+            Inlet | Tank => {
                 if store.room(item) == 0 { return false; }
                 store.add(item, 1);
                 self.things[o].total += 1;

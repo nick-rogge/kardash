@@ -65,16 +65,31 @@ Colours are at the top of `client/src/kit.ts`; ground colours are in `draw.ts`.
 
 ## Building rules
 
-- Drills, smelters and assemblers are 3 by 3 tiles. Drills and smelters built when they
-  were 2 by 2 stay that size and keep working.
+- Drills, smelters, assemblers and buffer tanks are 3 by 3 tiles. Ones built when they
+  were 2 by 2 stay that size.
+- Every machine has one way in and one way out, in the middle of opposite sides. A recipe
+  with several ingredients needs a mixed belt.
 
 - Machines need a concrete pad under all of them. Pads that touch count as one.
 - Logistics and logic can go on a pad or straight on the ground.
-- Drills go straight on stone, clay, sand or ore, never on a pad.
+- Drills go straight on a deposit (one tile is enough, more is faster) or anywhere on
+  sand. Never on a pad, soil or bare rock.
 - Pads can't cover water or ore. Trees are cleared automatically.
 - Building takes its cost from storage; removing gives it all back.
-- **Storage tanks** (what the player owns, one per item) are separate from **buffer
-  tanks** (holding items between machines). Storage inlets and outlets join the two.
+- **The inventory tank** comes first, is free, and there's one per world. It stands for
+  everything the player owns: three ways in, one way out. Its organizer sends out up to
+  four items in set amounts, waiting for any that has run out so the mix stays right.
+- **Buffer tanks** only hold items between machines. Storage inlets and outlets move items
+  between a belt and what the player owns, from anywhere.
+
+## Controls
+
+| | Mouse and keys | Touch |
+|---|---|---|
+| Place | Right click | Tap a spot, then Place |
+| Turn | Left click, or R (Shift+R back) | Tap the outline |
+| Belts | Drag. Pull an end on, or back to erase | The same |
+| Jump to | 1 to 6 categories, C belt, V wire, X erase, Q copy, B build, I storage, M map, WASD move | |
 
 ## Common changes
 

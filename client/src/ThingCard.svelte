@@ -16,7 +16,8 @@
     if (k === 'buffer') return n ? `${n} of 200 ${low(out)}` : 'Empty'
     if (k === 'outlet') return thing.choice.item ? `Sending out ${low(thing.choice.item)}` : 'Pick an item'
     if (k === 'inlet') return `${live.total.toLocaleString()} items stored`
-    if (k === 'drill') return live.ground[1] ? `${n >= 5 ? 'Full, needs somewhere to send' : 'Digging'} ${low(live.ground[0])} · ${live.total.toLocaleString()} dug` : 'Nothing left to dig'
+    if (k === 'tank') { const list = thing.choice.send.filter(s => s[0]); return !list.length ? 'Not sending anything out' : n ? `Sending out ${low(out)}` : `Waiting for ${list.map(s => low(s[0])).join(' or ')}` }
+    if (k === 'drill') return live.ground[1] ? `${n >= 5 ? 'Full, needs somewhere to send' : 'Digging'} ${low(live.ground[0])} at ${Math.round(live.ground[1] / thing.size ** 2 * 100)}% speed · ${live.total.toLocaleString()} dug` : 'Nothing here to dig'
     if (k === 'smelter' || k === 'assembler') {
       const r = recipe(thing.choice.recipe)!
       if (live.working) return `Working · ${live.total.toLocaleString()} made`
@@ -26,7 +27,20 @@
     return live.on ? 'On' : 'Off'
   })
   const text = (parts: Record<number, number>) => Object.entries(parts).map(([id, n]) => `${n} ${low(+id)}`).join(' + ')
-  const turns = $derived(['belt', 'splitter', 'buffer', 'outlet', 'drill', 'smelter', 'assembler', 'sensor'].includes(thing.kind))
+  const turns = $derived(['belt', 'splitter', 'buffer', 'outlet', 'drill', 'smelter', 'assembler', 'sensor', 'tank'].includes(thing.kind))
+  const blend = $derived(Object.keys(recipe(thing.choice.recipe)?.in ?? {}).length > 1)
+  /** The organizer shows the rows in use and one more. */
+  const used = $derived((thing.choice.send ?? []).reduce((n, s, i) => s[0] ? i + 1 : n, 0))
+  const all = $derived(game.rules!.recipes)
+  function send(slot: number, id: number, n: number) {
+    const list = [0, 1, 2, 3].map(s => [...(thing.choice.send[s] ?? [0, 0])] as [number, number])
+    list[slot] = id ? [id, Math.max(1, Math.min(50, n || 1))] : [0, 0]
+    choose(thing, { send: list })
+  }
+  function sendFor(id: number) {
+    const needs = Object.entries(recipe(id)?.in ?? {})
+    choose(thing, { send: [0, 1, 2, 3].map(s => needs[s] ? [+needs[s][0], needs[s][1]] : [0, 0]) })
+  }
   const val = (e: Event) => +(e.currentTarget as HTMLSelectElement).value
 </script>
 
@@ -44,6 +58,24 @@
       <select value={thing.choice.recipe} onchange={e => choose(thing, { recipe: val(e) })}>
         {#each recipes as r (r.id)}<option value={r.id}>{item(r.out[0]).name}{r.out[1] > 1 ? ` ×${r.out[1]}` : ''} from {text(r.in)}</option>{/each}
       </select></label>
+    {#if blend}<p class="tip">This needs a mixed belt. The inventory tank can send one in the right amounts.</p>{/if}
+  {:else if thing.kind === 'tank'}
+    <div class="send">
+      {#each [0, 1, 2, 3].slice(0, 1 + used) as s}
+        {@const [id, n] = thing.choice.send[s] ?? [0, 0]}
+        <select aria-label="Item {s + 1} to send" value={id} onchange={e => send(s, val(e), n)}>
+          <option value={0}>{s ? 'And…' : 'Pick what to send out'}</option>
+          {#each solid as i (i.id)}<option value={i.id}>{i.name}</option>{/each}
+        </select>
+        <input type="number" aria-label="How many of item {s + 1}" min="1" max="50" disabled={!id} value={id ? n : ''} onchange={e => send(s, id, +e.currentTarget.value)} />
+      {/each}
+    </div>
+    <label>Or send the ingredients for
+      <select value={0} onchange={e => { sendFor(val(e)); e.currentTarget.value = '0' }}>
+        <option value={0}>Pick something to make</option>
+        {#each all as r (r.id)}<option value={r.id}>{item(r.out[0]).name}</option>{/each}
+      </select></label>
+    <button class="small" onclick={() => (game.window = 'storage')}>See what's inside</button>
   {:else if thing.kind === 'outlet'}
     <label>Item
       <select value={thing.choice.item} onchange={e => choose(thing, { item: val(e) })}>

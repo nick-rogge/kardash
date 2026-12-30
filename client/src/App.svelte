@@ -5,7 +5,7 @@
   import ThingCard from './ThingCard.svelte'
   import Tools from './Tools.svelte'
   import Window from './Window.svelte'
-  import { closeSheet, creative, example, find, game, gather, item, leaveWorld, liftPad, newWorld, openSheet, openWorld, padHas, sheets, stopBuilding, unpick } from './game.svelte'
+  import { closeSheet, creative, example, find, game, gather, item, leaveWorld, liftPad, newWorld, openSheet, openWorld, padHas, sheets, startBuilding, stopBuilding, TABS, unpick } from './game.svelte'
 
   const GROUND = ['Deep sea', 'Shallow sea', 'Fresh water', 'Sand', 'Grassland', 'Dry earth', 'Rock', 'Snow']
   let seed = $state(''), mode = $state('creative')
@@ -23,18 +23,28 @@
   function hold() { stop(); gather(); holding = setInterval(gather, 210) }
   function stop() { clearInterval(holding); holding = undefined }
   function make(e: SubmitEvent) { e.preventDefault(); newWorld(seed, mode); seed = '' }
-  function startBuilding(tool: 'pick' | 'pad' = 'pick') { unpick(); game.window = ''; game.building = true; game.tool = tool }
   function blueprint() {
     const all = sheets()
     if (!locked && all.length === 1) openSheet(all[0]); else game.window = 'blueprint'
   }
   function keys(e: KeyboardEvent) {
     if (!game.world || game.window || e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.ctrlKey || e.metaKey) return
-    if (e.key === 'g') gather()
-    if (e.key === 'i') game.window = 'storage'
-    if (e.key === 'r') game.turn = (game.turn + 1) % 4
-    if (e.key === 'b' && !game.building) startBuilding()
-    if (e.key === 'm' && !game.sheet) map?.toggleFar()
+    // Buttons keep Enter and Space for themselves.
+    if (e.key === 'Enter' && e.target instanceof HTMLButtonElement) return
+    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key
+    if (map?.nudge(key)) return e.preventDefault()
+    if (game.far && key !== 'm' && key !== 'Escape') return
+    const tab = TABS[+key - 1]
+    if (tab) { if (!game.building) startBuilding(); game.tab = tab }
+    if (key === 'c') startBuilding({ kind: 'belt' })
+    if (key === 'v') startBuilding('wire')
+    if (key === 'x') startBuilding('erase')
+    if (key === 'q') map?.copy()
+    if (key === 'g') gather()
+    if (key === 'i') game.window = 'storage'
+    if (key === 'r') map?.turnHere(e.shiftKey ? -1 : 1)
+    if (key === 'b' && !game.building) startBuilding()
+    if (key === 'm' && !game.sheet) map?.toggleFar()
     if (e.key === 'Escape') { if (game.tool !== 'pick') game.tool = 'pick'; else if (game.tile) unpick(); else if (game.sheet) closeSheet(); else stopBuilding() }
   }
 </script>
@@ -128,12 +138,15 @@
         {/if}
       </section>
     {/if}
+    {#if !creative() && !game.hasTank && !game.building && !game.far}
+      <button class="go first" onclick={() => { game.tab = 'General'; startBuilding({ kind: 'tank' }) }}>Place your free inventory tank</button>
+    {/if}
     {#if game.building}
-      <Tools />
+      <Tools place={() => map?.place()} />
     {:else}
       <nav aria-label="Main">
         <button onclick={() => (game.window = 'storage')}>{@render glyph('M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 6c0 1.7 3.1 3 7 3s7-1.3 7-3-3.1-3-7-3-7 1.3-7 3zM5 12c0 1.700 3.1 3 7 3s7-1.3 7-3')}Storage</button>
-        <button class={{ off: locked }} onclick={() => locked ? (game.window = 'blueprint') : startBuilding()}>{@render glyph(locked ? 'M5 11h14v9H5zM8 11V7.5a4 4 0 0 1 8 0V11' : 'M14 6l4 4M4 20l9.500-9.500M12 4l8 8-2.500 2.500-8-8z')}Build</button>
+        <button onclick={() => { if (!creative()) game.tab = 'General'; startBuilding() }}>{@render glyph('M14 6l4 4M4 20l9.500-9.500M12 4l8 8-2.500 2.500-8-8z')}Build</button>
         <button class={{ off: locked }} onclick={blueprint}>{@render glyph(locked ? 'M5 11h14v9H5zM8 11V7.5a4 4 0 0 1 8 0V11' : 'M4 4h16v16H4zM4 10h16M10 10v10')}Blueprint</button>
         <button onclick={() => (game.window = 'find')}>{@render glyph('M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5L20.5 20.5')}Find</button>
         <button aria-pressed={game.far} onclick={() => map?.toggleFar()}>{@render glyph('M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14')}{game.far ? 'Go back' : 'Map'}</button>
@@ -153,7 +166,7 @@
           {/each}
         </ul>
       {/each}
-      <p class="foot">{creative() ? 'Creative mode: every tank is endless, so building is free.' : `One tank for each item, up to ${game.rules.tank}. Building takes what it costs from here.`}</p>
+      <p class="foot">{creative() ? 'Creative mode: storage is endless, so building is free.' : `Your inventory tank holds up to ${game.rules.tank} of each item. Building takes what it costs from here.`}</p>
     </Window>
   {:else if game.window === 'find'}
     <Window title="Find the nearest" close={() => (game.window = '')}>

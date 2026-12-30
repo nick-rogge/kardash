@@ -87,12 +87,11 @@ fn splitters_share_evenly_and_overflow_last() {
 fn a_production_line_makes_motors() {
     let mut l = Lab::new();
     let recipe = |recipe| Some(Choice { recipe, ..Default::default() });
-    l.supply(0, 1, 18);
-    l.belts(1, 2, 1);
-    l.supply(0, 3, 19);
-    l.belts(1, 2, 3);
-    l.put(Kind::Assembler, 3, 1, 0, recipe(9));
-    let end = l.put(Kind::Inlet, 6, 2, 0, None);
+    // One belt carries both ingredients, in the amounts the tank was told to send.
+    l.put(Kind::Tank, 0, 0, 0, Some(Choice { send: [(18, 2), (19, 4), (0, 0), (0, 0)], ..Default::default() }));
+    l.belts(5, 7, 2);
+    l.put(Kind::Assembler, 8, 1, 0, recipe(9));
+    let end = l.put(Kind::Inlet, 11, 2, 0, None);
     l.run(20 * 63);
     assert!((18..=21).contains(&l.total(end)), "{}", l.total(end)); // one every 3 seconds
 }
@@ -181,6 +180,63 @@ fn building_rules() {
     assert_eq!(l.w.factory.things.last().unwrap().out, (item::IRON, 5));
 }
 
+/// Somewhere clear, out of the way of the spot a test uses.
+fn place_tank(w: &mut World, r: &Rules) {
+    let (x, y) = w.spawn;
+    let mut tank = |n: i32| w.build(r, &[Place { kind: Kind::Tank, x: x + 8 + n % 8 * 5, y: y + n / 8 * 5, r: 0, choice: None }]);
+    assert!((0..64).any(|n| tank(n).is_ok()));
+    assert!((0..64).all(|n| tank(n).unwrap_err().contains("already have")), "only one each");
+}
+
+#[test]
+fn machines_have_one_way_in() {
+    let made = |x: i32, y: i32, r: u8| {
+        let mut l = Lab::new();
+        let smelter = l.put(Kind::Smelter, 5, 5, 0, Some(Choice { recipe: 1, ..Default::default() }));
+        l.put(Kind::Outlet, x, y, r, Some(Choice { item: item::IRON, ..Default::default() }));
+        l.run(200);
+        l.total(smelter)
+    };
+    assert!(made(4, 6, 0) > 0, "the middle of the back");
+    for (x, y, r) in [(4, 5, 0), (4, 7, 0), (6, 4, 1), (6, 8, 3), (8, 6, 2)] { assert_eq!(made(x, y, r), 0, "{x} {y}"); }
+}
+
+#[test]
+fn the_tank_takes_items_on_three_sides() {
+    let r = rules();
+    let mut w = World::new(&r, "test", Mode::Creative, Save::default());
+    let lab = Lab::new();
+    w.lay_pad(&r, Pad { x: lab.x, y: lab.y, w: 30, h: 16 }).unwrap();
+    let mut l = Lab { w, r, ..lab };
+    let tank = l.put(Kind::Tank, 5, 5, 0, None);
+    for (x, y, r) in [(4, 7, 0), (7, 4, 1), (7, 10, 3), (10, 7, 2), (4, 6, 0)] { l.put(Kind::Outlet, x, y, r, Some(Choice { item: item::COAL, ..Default::default() })); }
+    l.run(100);
+    let held = |x, y| l.w.factory.get(l.id(x, y)).unwrap().out.1;
+    assert!((59..=61).contains(&l.total(tank)), "{}", l.total(tank)); // four a second through each of three
+    assert_eq!((held(10, 7), held(4, 6)), (1, 1), "the way out and off-center are closed");
+}
+
+#[test]
+fn drills_like_ore_and_sand_but_not_rock() {
+    let r = rules();
+    let mut l = Lab::new();
+    let seed = l.w.seed;
+    let (mut lone, mut sand, mut rock) = (None, None, None);
+    for n in 0..400 * 400 {
+        let (x, y) = (l.w.spawn.0 + n % 400 - 200, l.w.spawn.1 + n / 400 - 200);
+        let t: Vec<_> = (0..9).map(|i| worldgen::tile(seed, x + i % 3, y + i / 3)).collect();
+        if t.iter().any(|t| t.ground.is_water() || t.land != 0) || (0..9).any(|i| l.w.factory.at.contains_key(&(x + i % 3, y + i / 3)) || l.w.pads[0].x <= x + i % 3 && x < l.w.pads[0].x + 30 && l.w.pads[0].y <= y + 2 && y < l.w.pads[0].y + 16) { continue; }
+        let ore = t.iter().filter(|t| t.deposit != 0).count();
+        if ore == 1 && t.iter().any(|t| t.deposit == item::IRON) { lone = Some((x, y)); }
+        if ore == 0 && t.iter().all(|t| t.item() == item::SAND) { sand = Some((x, y)); }
+        if ore == 0 && t.iter().all(|t| t.item() == item::STONE) { rock = Some((x, y)); }
+    }
+    let mut drill = |(x, y)| l.w.build(&r, &[Place { kind: Kind::Drill, x, y, r: 0, choice: None }]).map(|_| l.w.factory.things.last().unwrap().ground);
+    assert_eq!(drill(lone.expect("some edge of an iron patch")), Ok((item::IRON, 1)));
+    assert_eq!(drill(sand.expect("a beach")), Ok((item::SAND, 9)));
+    if let Some(rock) = rock { assert!(drill(rock).is_err()); }
+}
+
 #[test]
 fn story_takes_the_cost_from_tanks() {
     let mut r = rules();
@@ -192,6 +248,9 @@ fn story_takes_the_cost_from_tanks() {
     let buffer = |w: &mut World, r: &Rules, x| w.build(r, &[Place { kind: Kind::Buffer, x, y, r: 0, choice: None }]);
     assert!(buffer(&mut w, &r, x).unwrap_err().contains("Copper era"));
     r.era = 2;
+    assert!(w.build(&r, &[Place { kind: Kind::Belt, x, y, r: 0, choice: None }]).unwrap_err().contains("inventory tank first"));
+    place_tank(&mut w, &r);
+    assert_eq!((w.storage.has(13), w.storage.has(16)), (100, 100), "the tank is free");
     buffer(&mut w, &r, x).unwrap();
     assert_eq!((w.storage.has(13), w.storage.has(16)), (96, 96));
     w.handle(&r, 1, Ask::Remove { list: vec![(x + 1, y + 1)] });
@@ -210,6 +269,9 @@ fn gathering_fills_a_tank_then_stops() {
     let (tree, water, iron) = (at(item::TREE), at(item::WATER), at(item::IRON));
     let wood = w.tile(tree.0, tree.1).amount as u64;
     let gather = |w: &mut World, p: (i32, i32), ticks| for _ in 0..ticks { w.handle(&r, 1, Ask::Gather { x: p.0, y: p.1 }); w.step(&r); };
+    gather(&mut w, tree, 10);
+    assert_eq!(w.storage.has(item::TREE), 0, "nowhere to keep it yet");
+    place_tank(&mut w, &r);
     gather(&mut w, tree, 100);
     assert_eq!((w.storage.has(item::TREE), w.tile(tree.0, tree.1).deposit), (wood, 0));
     gather(&mut w, water, 1000);

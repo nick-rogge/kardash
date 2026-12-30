@@ -1,10 +1,10 @@
 <!-- The map: drag to move, pinch or scroll to zoom, tap a tile to pick it. -->
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import { SIZE, paint } from './draw'
   import { INK, MEASURE, PAPER } from './kit'
-  import { LOGIC, MOVE_MS, SENDS, DX, DY, beltPoint, beltShadow, drawCargo, drawFlat, drawThing, forget, isFlat, type State, type Thing } from './things'
-  import { EDGE, build, building, cameFrom, camera, chunks, erase, game, goTo, join, layPad, look, map, need, padHas, recipe, select, states, thingAt, things, unpick, wire } from './game.svelte'
+  import { LOGIC, MOVE_MS, portsOf, SIGNALS, DX, DY, beltPoint, beltShadow, drawCargo, drawFlat, drawThing, forget, isFlat, type State, type Thing } from './things'
+  import { EDGE, build, building, cameFrom, camera, chunks, erase, fits, game, goTo, item, join, landAt, layPad, look, map, need, padHas, recipe, select, states, thingAt, things, turnThing, unpick, wire, worthPicking } from './game.svelte'
 
   let canvas: HTMLCanvasElement
   const MAX = 56
@@ -43,7 +43,9 @@
     return () => { cancelAnimationFrame(frame); clearInterval(retry); resize.disconnect() }
   })
 
-  $effect(() => { void [game.tile?.x, game.tile?.y, game.sheet, game.tool, game.turn, game.wireFrom, game.layers.Logistics, game.layers.Machines, game.layers.Logic]; path = []; map.changed = true })
+  $effect(() => { void [game.tile, game.turn, game.wireFrom, game.layers.Logistics, game.layers.Machines, game.layers.Logic]; map.changed = true })
+  $effect(() => { void [game.sheet, game.tool, game.building]; path = []; pull = null; map.changed = true })
+  $effect(() => { void game.tool; void game.building; untrack(() => { if (game.aimed) { game.aimed = false; hover = null } }) })
 
   function glide() {
     const to = camera.goto
@@ -211,7 +213,7 @@
     const sheet = game.sheet, wires = z >= 9
     const seen: Thing[] = []
     for (const t of things.values()) if (t.x + t.size > left - 1 && t.y + t.size > top - 1 && t.x < right + 1 && t.y < bottom + 1) seen.push(t)
-    const fade = (t: Thing) => !sheet ? 1 : !game.layers[building(t.kind).group] ? 0.12 : padHas(sheet, t.x, t.y) ? 1 : 0.4
+    const fade = (t: Thing) => !sheet ? 1 : !game.layers[layer(t.kind)] ? 0.12 : padHas(sheet, t.x, t.y) ? 1 : 0.4
     const flats = seen.filter(t => isFlat(t.kind)), others = seen.filter(t => !isFlat(t.kind))
     // Belts everywhere move in step, so one clock does for all of them.
     let last = -1e9
@@ -261,6 +263,7 @@
     show(true) // on top of the wires, so gates stay readable
     g.globalAlpha = 1
   }
+  const layer = (kind: string) => { const g = building(kind).group; return g in game.layers ? g : 'Machines' }
   const RUNS = ['drill', 'smelter', 'assembler']
 
   /** Where an item is right now: half its step is on the tile it left, half on this one. */
@@ -299,16 +302,87 @@
     }
   }
   const way = (a: [number, number], b: [number, number]) => b[0] > a[0] ? 0 : b[1] > a[1] ? 1 : b[0] < a[0] ? 2 : 3
-  function belts() {
-    return path.map(([x, y], n) => ({ kind: 'belt', x, y, r: path[n + 1] ? way(path[n], path[n + 1]) : n ? way(path[n - 1], path[n]) : game.turn }))
+  /** The belts this path makes, on from `base` if that's given. */
+  function belts(base?: [number, number]) {
+    const line = base ? [base, ...path] : path, end = line[line.length - 1], before = line[line.length - 2]
+    const mine = (x: number, y: number) => pull?.trail.some(t => t.x === x && t.y === y)
+    // Drawn up to another line, it joins that line instead of turning it.
+    const joins = before && thingAt(...end)?.kind === 'belt' && !mine(...end) && thingAt(...before)?.kind !== 'belt' || (base && before && thingAt(...end)?.kind === 'belt' && !mine(...end))
+    return line.map(([x, y], n) => ({ kind: 'belt', x, y, r: line[n + 1] ? way(line[n], line[n + 1]) : n ? way(line[n - 1], line[n]) : game.turn }))
+      .slice(0, joins ? -1 : undefined)
       .filter(b => { const t = thingAt(b.x, b.y); return !t || t.kind === 'belt' })
+  }
+
+  // ---- pulling a belt's end: forward to go on, back to erase
+
+  /** The line being pulled, from its end backwards, and how many of those tiles have been taken back. */
+  let pull: { trail: Thing[]; cut: number } | null = null
+  const ahead = (t: Thing): [number, number] => [t.x + DX[t.r], t.y + DY[t.r]]
+  const isEnd = (t: Thing | undefined): t is Thing => t?.kind === 'belt' && !thingAt(...ahead(t)) && (landAt(...ahead(t))?.ground ?? 9) > 2
+  const same = (a: [number, number], b: [number, number]) => a[0] === b[0] && a[1] === b[1]
+  /** Belt ends that show a handle: the picked one, or all of them while the belt tool is out. */
+  function ends(): Thing[] {
+    if (game.building && kind() === 'belt') return [...things.values()].filter(isEnd)
+    return (!game.building || game.tool === 'pick') && game.thing && isEnd(things.get(game.thing.id)) ? [things.get(game.thing.id)!] : []
+  }
+  function grab(at: [number, number]) {
+    const end = ends().find(t => same([t.x, t.y], at)) ?? ends().find(t => same(ahead(t), at))
+    if (!end) return false
+    const trail = [end]
+    for (let t = end; trail.length < 400;) {
+      const from = join(t).from, back = thingAt(t.x + DX[from], t.y + DY[from])
+      if (back?.kind !== 'belt' || back.r !== (from + 2) % 4 || trail.includes(back)) break
+      trail.push(t = back)
+    }
+    pull = { trail, cut: 0 }
+    path = same(ahead(end), at) ? [at] : []
+    return true
+  }
+  function tug(to: [number, number]) {
+    const { trail } = pull!, last = trail[trail.length - 1], from = join(last).from
+    const spot = (n: number): [number, number] => n < trail.length ? [trail[n].x, trail[n].y] : [last.x + DX[from], last.y + DY[from]]
+    for (let guard = 0; guard < 400; guard++) {
+      // Back over the line, however fast the finger went.
+      const k = trail.findIndex(t => t.x === to[0] && t.y === to[1]), p = path.findIndex(q => same(q, to))
+      if (k >= 0) { pull!.cut = k; path = []; return }
+      if (p >= 0) { path.length = p + 1; return }
+      const cut = pull!.cut, [a, b] = path[path.length - 1] ?? spot(cut)
+      if (same([a, b], to)) return
+      const across = Math.abs(to[0] - a) >= Math.abs(to[1] - b)
+      const next: [number, number] = across ? [a + Math.sign(to[0] - a), b] : [a, b + Math.sign(to[1] - b)]
+      if (path.length) { if (same(next, path[path.length - 2] ?? spot(cut))) path.pop(); else path.push(next) }
+      else if (cut < trail.length && same(next, spot(cut + 1))) pull!.cut++
+      else if (cut < trail.length) path.push(next)
+      else return
+    }
+  }
+  /** What letting go now would build and take away. */
+  function pulled() {
+    const { trail, cut } = pull!, base = trail[cut]
+    const add = base && path.length ? belts([base.x, base.y]) : []
+    return { add, gone: trail.slice(0, cut).filter(t => !add.some(b => b.x === t.x && b.y === t.y)).map(t => [t.x, t.y] as [number, number]) }
+  }
+  function letGo() {
+    const { add, gone } = pulled(), end = add[add.length - 1] ?? pull!.trail[pull!.cut]
+    if (!add.length && !gone.length) return false
+    erase(gone); build(add)
+    if (kind() !== 'belt') { if (end) select(end.x, end.y); else unpick() }
+    return true
   }
   function rectangle() {
     const [[ax, ay], [bx, by]] = path
     const w = Math.min(64, Math.abs(bx - ax) + 1), h = Math.min(64, Math.abs(by - ay) + 1)
     return { x: bx < ax ? ax - w + 1 : ax, y: by < ay ? ay - h + 1 : ay, w, h }
   }
-  function finish() {
+  function finish(mouse: boolean) {
+    if (pull) {
+      const did = letGo()
+      pull = null; path = []
+      if (!did && mouse && kind() === 'belt') turn()
+      return
+    }
+    // A click that didn't draw anything turns the outline, as it does for machines.
+    if (mouse && kind() === 'belt' && path.length === 1) { path = []; turn(); return }
     if (game.tool === 'pad' && path.length === 2) layPad(rectangle())
     else if (game.tool === 'erase') erase(path)
     else if (kind() === 'belt') build(belts())
@@ -317,6 +391,19 @@
 
   /** What you're about to build. */
   function plan(g: CanvasRenderingContext2D, left: number, top: number, z: number) {
+    if (pull) {
+      const { add, gone } = pulled()
+      g.fillStyle = 'rgba(217,66,31,.6)'
+      for (const [x, y] of gone) g.fillRect(px(x, left, z), px(y, top, z), z, z)
+      ghosts(g, add, left, top, z, 0.8)
+      return
+    }
+    if (!path.length && z >= 9) for (const t of ends()) {
+      const [x, y] = ahead(t)
+      if (x < left - 1 || y < top - 1 || x > left + canvas.width / z || y > top + canvas.height / z) continue
+      ghosts(g, [{ kind: 'belt', x, y, r: t.r }], left, top, z, 0.5)
+      placedArrow(g, px(x, left, z) + z / 2, px(y, top, z) + z / 2, t.r, Math.max(z * 0.3, 9 * dpr))
+    }
     if (!game.building) return
     if (path.length && game.tool === 'pad') {
       const p = rectangle(), x = px(p.x, left, z), y = px(p.y, top, z)
@@ -331,31 +418,93 @@
       g.fillStyle = 'rgba(217,66,31,.55)'
       for (const [x, y] of path) g.fillRect(px(x, left, z), px(y, top, z), z, z)
     } else if (path.length) {
-      g.globalAlpha = 0.75
-      let r = -1
-      for (const b of belts()) { drawFlat(g, b, r < 0 ? (b.r + 2) % 4 : (r + 2) % 4, 0, px(b.x, left, z), px(b.y, top, z), px(b.x + 1, left, z), px(b.y + 1, top, z), z, !!game.sheet); r = b.r }
-      g.globalAlpha = 1
+      ghosts(g, belts(), left, top, z, 0.75)
     } else if (hover && kind()) {
-      g.globalAlpha = 0.6
       const [x, y] = corner(hover)
+      g.globalAlpha = 0.7
       const t = { kind: kind(), r: game.turn, size: building(kind()).size }
       if (isFlat(t.kind)) drawFlat(g, t, (t.r + 2) % 4, 0, px(x, left, z), px(y, top, z), px(x + 1, left, z), px(y + 1, top, z), z, !!game.sheet)
-      else drawThing(g, t, 0, SENDS.includes(t.kind) ? [{ side: t.r, at: (t.size - 1) >> 1, out: true }] : [], px(x, left, z), px(y, top, z), z, !!game.sheet, 0, null)
+      else drawThing(g, t, 0, portsOf(t.kind, t.r, t.size), px(x, left, z), px(y, top, z), z, !!game.sheet, 0, null)
       g.globalAlpha = 1
+      frame(g, t, x, y, left, top, z)
     }
     const from = things.get(game.wireFrom)
     if (from) { g.strokeStyle = '#1a8f4e'; g.lineWidth = 3 * dpr; g.strokeRect(px(from.x, left, z), px(from.y, top, z), z, z) }
   }
+  function ghosts(g: CanvasRenderingContext2D, list: { kind: string; x: number; y: number; r: number }[], left: number, top: number, z: number, alpha: number) {
+    g.globalAlpha = alpha
+    let r = -1
+    for (const b of list) { drawFlat(g, b, r < 0 ? (b.r + 2) % 4 : (r + 2) % 4, 0, px(b.x, left, z), px(b.y, top, z), px(b.x + 1, left, z), px(b.y + 1, top, z), z, !!game.sheet); r = b.r }
+    g.globalAlpha = 1
+  }
+  function placedArrow(g: CanvasRenderingContext2D, x: number, y: number, r: number, s: number, color = '#17242c') {
+    g.save(); g.translate(x, y); g.rotate(r * Math.PI / 2)
+    g.fillStyle = color; g.strokeStyle = '#fff'; g.lineWidth = Math.max(1.5 * dpr, s * 0.14)
+    g.beginPath(); g.arc(0, 0, s, 0, 7); g.fill(); g.stroke()
+    g.lineCap = g.lineJoin = 'round'; g.lineWidth = s * 0.24
+    g.beginPath(); g.moveTo(-s * 0.42, 0); g.lineTo(s * 0.42, 0); g.moveTo(s * 0.06, -s * 0.38); g.lineTo(s * 0.45, 0); g.lineTo(s * 0.06, s * 0.38); g.stroke()
+    g.restore()
+  }
+  /** The outline round something about to be placed: whether it fits, and which way items go in and out. */
+  function frame(g: CanvasRenderingContext2D, t: { kind: string; r: number; size: number }, x: number, y: number, left: number, top: number, z: number) {
+    const { ok, digs, share } = fits(t.kind, x, y), c = ok ? '#1a8f4e' : '#d9421f'
+    const ax = px(x, left, z), ay = px(y, top, z), w = t.size * z
+    g.fillStyle = ok ? 'rgba(75,224,138,.16)' : 'rgba(217,66,31,.3)'; g.fillRect(ax, ay, w, w)
+    g.strokeStyle = '#fff'; g.lineWidth = 5 * dpr; g.strokeRect(ax, ay, w, w)
+    g.strokeStyle = c; g.lineWidth = 2.5 * dpr; g.strokeRect(ax, ay, w, w)
+    const ports = portsOf(t.kind, t.r, t.size), s = Math.max(z * 0.3, 8 * dpr)
+    if (isFlat(t.kind) || t.kind === 'sensor') ports.push({ side: t.r, at: 0, out: true })
+    for (const p of ports) {
+      const along = (p.at + 0.5) * z, off = s * 1.25
+      const cx = ax + [w + off, along, -off, along][p.side], cy = ay + [along, w + off, along, -off][p.side]
+      placedArrow(g, cx, cy, p.out ? p.side : (p.side + 2) % 4, s, p.out ? '#b9661a' : '#1c5fa8')
+    }
+    if (t.kind !== 'drill') return
+    const label = share ? `${item(digs).name} · ${Math.round(share * 100)}% speed` : 'Needs ore or sand'
+    g.font = `600 ${18 * dpr}px "Barlow Condensed", sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'
+    const wide = g.measureText(label).width + 18 * dpr, cx = ax + w / 2, cy = ay - s * 2.6 - 16 * dpr
+    g.fillStyle = '#1d2620'; g.fillRect(cx - wide / 2, cy - 14 * dpr, wide, 28 * dpr)
+    g.fillStyle = '#fff'; g.fillText(label, cx, cy + dpr)
+  }
   /** Bigger things are centred on the finger. */
   const corner = ([x, y]: [number, number]): [number, number] => { const m = (building(kind()).size - 1) >> 1; return [x - m, y - m] }
 
-  function tap(at: [number, number]) {
+  function tap(at: [number, number], mouse: boolean) {
     if (!game.building || game.tool === 'pick') {
-      if (game.sheet && !thingAt(...at)) return unpick()
+      if (game.sheet || game.building ? !thingAt(...at) : !worthPicking(...at)) return unpick()
       return select(...at)
     }
     if (game.tool === 'wire') return wire(thingAt(...at))
-    if (typeof game.tool === 'object') { const [x, y] = corner(at); build([{ kind: game.tool.kind, x, y, r: game.turn }]) }
+    if (mouse) return turn()
+    // By touch, a tap puts the outline down. Tapping it again turns it, and Place builds it.
+    const [x, y] = hover ? corner(hover) : [0, 0], size = building(kind()).size
+    if (hover && game.aimed && at[0] >= x && at[1] >= y && at[0] < x + size && at[1] < y + size) return turn()
+    hover = at
+    game.aimed = true
+  }
+  const turn = (by = 1) => { game.turn = (game.turn + by + 4) % 4; map.changed = true }
+  /** Builds what's outlined, where it's outlined. */
+  export function place() {
+    if (!hover || typeof game.tool !== 'object' || game.far) return
+    const [x, y] = corner(hover), { kind, choice } = game.tool
+    if (kind === 'tank' && fits(kind, x, y).ok) { game.tool = 'pick'; if (!game.sheet) game.building = false }
+    build([{ kind, x, y, r: game.turn, choice: choice && $state.snapshot(choice) as typeof choice }])
+    if (game.aimed) { game.aimed = false; hover = null }
+    map.changed = true
+  }
+  /** Turns the outline, or else the thing that's picked or under the mouse. */
+  export function turnHere(by: number) {
+    if (kind()) return turn(by)
+    const t = game.thing ?? (hover && thingAt(...hover))
+    if (t && !(SIGNALS.includes(t.kind) && t.kind !== 'sensor')) for (let n = by < 0 ? 3 : 1; n--;) turnThing(t.id)
+  }
+  /** Picks up the same kind of thing, set the same way, as the one under the mouse. */
+  export function copy() {
+    const t = (hover && thingAt(...hover)) || game.thing
+    if (!t || t.kind === 'tank') return
+    unpick()
+    game.building = true; game.turn = t.r; game.tab = building(t.kind).group
+    game.tool = { kind: t.kind, choice: $state.snapshot(t.choice) as typeof t.choice }
   }
 
   function picked(g: CanvasRenderingContext2D, left: number, top: number, z: number) {
@@ -401,23 +550,28 @@
     map.changed = true
   }
   function down(e: PointerEvent) {
+    const mouse = e.pointerType === 'mouse'
+    if (mouse) hover = tileAt(e)
+    if (mouse && (e.button === 2 || (e.button === 0 && e.ctrlKey))) return place()
+    if (mouse && e.button > 1) return
     canvas.setPointerCapture(e.pointerId)
     if (!fingers.size) moved = 0
     fingers.set(e.pointerId, { x: e.offsetX, y: e.offsetY })
     camera.goto = null
-    hover = null
     // One finger draws; a second means they want to move the map instead.
-    path = []
-    if (draws() && fingers.size === 1 && e.button === 0 && !game.far) { drawing = true; reach(tileAt(e)); map.changed = true }
+    path = []; pull = null
+    if (fingers.size === 1 && e.button === 0 && !game.far && grab(tileAt(e))) { drawing = true; map.changed = true }
+    else if (draws() && fingers.size === 1 && e.button === 0 && !game.far) { drawing = true; reach(tileAt(e)); map.changed = true }
     else drawing = false
   }
   function move(e: PointerEvent) {
     const was = fingers.get(e.pointerId)
     if (!was) {
-      if (e.pointerType === 'mouse' && game.building) { hover = tileAt(e); map.changed = true }
+      if (e.pointerType === 'mouse') { hover = tileAt(e); if (game.building) map.changed = true }
       return
     }
-    if (drawing) { reach(tileAt(e)); fingers.set(e.pointerId, { x: e.offsetX, y: e.offsetY }); map.changed = true; return }
+    if (e.pointerType === 'mouse') hover = tileAt(e)
+    if (drawing) { if (pull) tug(tileAt(e)); else reach(tileAt(e)); fingers.set(e.pointerId, { x: e.offsetX, y: e.offsetY }); map.changed = true; return }
     const at = { x: e.offsetX, y: e.offsetY }
     const other = [...fingers].find(([id]) => id !== e.pointerId)?.[1]
     const share = other ? 0.5 : 1
@@ -436,7 +590,7 @@
     const had = fingers.delete(e.pointerId)
     if (drawing) {
       drawing = false
-      if (e.type === 'pointercancel') path = []; else finish()
+      if (e.type === 'pointercancel') { path = []; pull = null } else finish(e.pointerType === 'mouse')
       map.changed = true
       return
     }
@@ -444,30 +598,31 @@
     const [x, y] = tileAt(e)
     if (Math.max(Math.abs(x), Math.abs(y)) >= EDGE) return
     if (game.far) goTo(x, y) // from up here a tap means "take me there"
-    else tap([x, y])
+    else tap([x, y], e.pointerType === 'mouse')
   }
   function wheel(e: WheelEvent) {
     e.preventDefault()
     zoomAt(e.offsetX, e.offsetY, Math.exp(-Math.max(-60, Math.min(60, e.deltaY)) * 0.004))
   }
-  function key(e: KeyboardEvent) {
+  /** Moves or zooms for a key, and says whether it did. */
+  export function nudge(name: string) {
     const step = 70 / camera.zoom
-    const go = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key]
+    const go = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step], a: [-step, 0], d: [step, 0], w: [0, -step], s: [0, step] }[name]
     if (go) { camera.x += go[0]; camera.y += go[1]; camera.goto = null; map.changed = true }
-    else if (e.key === '+' || e.key === '=') zoomAt(width / 2, height / 2, 1.25)
-    else if (e.key === '-') zoomAt(width / 2, height / 2, 0.8)
-    else if (e.key === 'Enter') select(Math.floor(camera.x), Math.floor(camera.y))
-    else return
-    e.preventDefault()
+    else if (name === '+' || name === '=') zoomAt(width / 2, height / 2, 1.25)
+    else if (name === '-') zoomAt(width / 2, height / 2, 0.8)
+    else if (name === 'Enter') { if (kind()) place(); else select(Math.floor(camera.x), Math.floor(camera.y)) }
+    else return false
+    return true
   }
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
 <canvas bind:this={canvas} tabindex="0" role="application"
   aria-label="World map. Arrow keys move, plus and minus zoom, Enter picks the middle tile."
-  onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onpointerleave={() => { hover = null; map.changed = true }} onwheel={wheel} onkeydown={key}></canvas>
+  onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={up} onpointerleave={e => { if (e.pointerType === 'mouse') { hover = null; map.changed = true } }} oncontextmenu={e => e.preventDefault()} onwheel={wheel}></canvas>
 
 <style>
-  canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; outline-offset: -4px; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; outline: none; }
   canvas:active { cursor: grabbing; }
 </style>

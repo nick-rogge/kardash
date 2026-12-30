@@ -292,13 +292,15 @@ pub fn nearest(seed: u64, x: i32, y: i32, id: u8, max_chunks: i32, used_up: impl
                 let (ax, ay) = ((cx + i) * CHUNK, (cy + j) * CHUNK);
                 let near = spots(seed, ax, ay, ax + CHUNK - 1, ay + CHUNK - 1);
                 // Skip the slow part when no patch of this kind is close by.
-                if (item::STONE..=item::OIL).contains(&id) && id != item::STONE && !near.iter().any(|s| s.kind.id == id) { continue; }
+                if (item::STONE..=item::OIL).contains(&id) && !near.iter().any(|s| s.kind.id == id) { continue; }
                 for ty in ay..ay + CHUNK {
                     for tx in ax..ax + CHUNK {
                         if tx.abs() > EDGE || ty.abs() > EDGE { continue; }
                         let t = fill(seed, &isles, tx, ty, &near);
                         if t.land != 0 { continue; }
                         let gives = if t.deposit != 0 && !used_up(tx, ty) { t.deposit } else { t.ground.yields() };
+                        // Bare rock can be picked up by hand, but only a deposit is worth walking to.
+                        if id == item::STONE && t.deposit != id { continue; }
                         if gives != id { continue; }
                         let (dx, dy) = ((tx - x) as i64, (ty - y) as i64);
                         let d = dx * dx + dy * dy;

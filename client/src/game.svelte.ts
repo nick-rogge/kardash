@@ -2,7 +2,7 @@
 // latest answer and the map pieces near the camera.
 import { connect } from '$link'
 import { SIDE, SIZE, paintWorld, type Chunk } from './draw'
-import { DX, DY, SENDS, type Choice, type Port, type State, type Thing } from './things'
+import { DX, DY, SENDS, isFlat, portsOf, type Choice, type Port, type State, type Thing } from './things'
 
 export interface Item { id: number; name: string; symbol: string; color: string; era: number; group: string; gather: number; fluid?: boolean }
 export interface Building { kind: string; name: string; group: string; size: number; era: number; pad: boolean; cost: Record<number, number>; about: string }
@@ -18,7 +18,8 @@ export interface Pad { x: number; y: number; w: number; h: number }
 /** Pads that touch, treated as one, with the box around them. */
 export interface Sheet { pads: Pad[]; x0: number; y0: number; x1: number; y1: number }
 /** What a tap on the map does while building. */
-export type Tool = 'pick' | 'erase' | 'wire' | 'pad' | { kind: string }
+export type Tool = 'pick' | 'erase' | 'wire' | 'pad' | { kind: string; choice?: Choice }
+export const TABS = ['Extraction', 'Production', 'Logistics', 'Power', 'Logic', 'General']
 
 export const game = $state({
   online: false,
@@ -37,6 +38,9 @@ export const game = $state({
   window: '' as '' | 'storage' | 'find' | 'blueprint',
   building: false,
   tool: 'pick' as Tool,
+  tab: 'Production',
+  aimed: false, // by touch, an outline is waiting to be turned or placed
+  hasTank: false,
   turn: 0,
   wireFrom: 0,
   sheet: null as Sheet | null,
@@ -46,6 +50,8 @@ export const creative = () => game.world?.mode === 'creative'
 export const building = (kind: string) => game.rules!.buildings.find(b => b.kind === kind)!
 export const recipe = (id: number) => game.rules!.recipes.find(r => r.id === id)
 
+/** How a thing joins its neighbours. Only for drawing; the server works out its own. */
+export interface Join { from: number; ports: Port[] }
 /** Everything built, by id and by tile. The canvas reads these each frame. */
 export const things = new Map<number, Thing>()
 export const states = new Map<number, State>()
@@ -60,8 +66,6 @@ function mark(t: Thing, add: boolean) {
 }
 
 
-/** How a thing joins its neighbours. Only for drawing; the server works out its own. */
-export interface Join { from: number; ports: Port[] }
 const joins = new Map<number, Join>()
 const middle = (t: Thing) => (t.size - 1) >> 1
 /** The tile just outside, on one side. */
@@ -78,14 +82,12 @@ export function join(t: Thing): Join {
   let j = joins.get(t.id)
   if (j) return j
   j = { from: (t.r + 2) % 4, ports: [] }
-  const fed = (side: number, at = 0) => sendsTo(thingAt(...beside(t, side, at)), (side + 2) % 4, side % 2 ? t.x + at : t.x + (side ? 0 : t.size - 1), side % 2 ? t.y + (side === 1 ? t.size - 1 : 0) : t.y + at)
   if (t.kind === 'belt') {
+    const fed = (side: number) => sendsTo(thingAt(...beside(t, side, 0)), (side + 2) % 4, t.x, t.y)
     const sides = [1, 3].map(n => (t.r + n) % 4).filter(side => fed(side))
     if (!fed(j.from) && sides.length === 1) j.from = sides[0]
   } else if (t.kind !== 'splitter') {
-    const gives = SENDS.includes(t.kind)
-    if (gives) j.ports.push({ side: t.r, at: middle(t), out: true })
-    if (t.size > 1) for (let side = 0; side < 4; side++) for (let at = 0; at < t.size; at++) if (!(gives && side === t.r) && fed(side, at)) j.ports.push({ side, at, out: false })
+    j.ports = portsOf(t.kind, t.r, t.size)
   }
   joins.set(t.id, j)
   return j
@@ -125,7 +127,7 @@ const link = connect({
       game.tanks = m.tanks
       things.clear(); states.clear(); byTile.clear()
       for (const t of m.things) { things.set(t.id, t); mark(t, true) }
-      game.empty = !things.size
+      counted()
       setPads(m.pads)
       lastView = ''
       game.moved = false
@@ -143,8 +145,9 @@ const link = connect({
       for (const id of m.gone) { const t = things.get(id); if (t) mark(t, false); things.delete(id); states.delete(id) }
       for (const t of m.things) { const old = things.get(t.id); if (old) mark(old, false); things.set(t.id, t); mark(t, true) }
       if (game.thing) { const t = things.get(game.thing.id); if (t) game.thing = t; else pick(null) }
+      else if (game.tile) game.thing = thingAt(game.tile.x, game.tile.y) ?? null // picked just before it was built
       if (!things.has(game.wireFrom)) game.wireFrom = 0
-      game.empty = !things.size
+      counted()
       map.changed = true
     }
     else if (m.type === 'example') camera.goto = { x: m.x, y: m.y, zoom: Math.min(34, innerWidth / 20) }
@@ -180,6 +183,38 @@ function setTile(x: number, y: number, packed: number) {
     c.tiles[(ty * SIDE + tx) * 2] = packed
     c.version++
   }
+}
+
+/** The land at a tile, if that piece of the map has arrived. */
+export function landAt(x: number, y: number) {
+  const cx = Math.floor(x / SIZE), cy = Math.floor(y / SIZE), c = chunks.get(`${cx},${cy}`)
+  if (!c) return null
+  const v = c.tiles[((y - cy * SIZE + 1) * SIDE + x - cx * SIZE + 1) * 2]
+  return { ground: v & 15, deposit: v >> 4 }
+}
+const WOOD = 1, OIL = 8, SAND = 10, WET = 2, SANDY = 3, SOIL = [4, 5]
+export const padAt = (x: number, y: number) => game.pads.some(p => x >= p.x && y >= p.y && x < p.x + p.w && y < p.y + p.h)
+/** Is there anything here for an empty hand to pick? Plain ground isn't. */
+export function worthPicking(x: number, y: number) {
+  if (thingAt(x, y) || padAt(x, y)) return true
+  const l = landAt(x, y)
+  if (!l) return false
+  return creative() ? l.deposit > WOOD : l.deposit > 0 || !SOIL.includes(l.ground)
+}
+/** Would this fit here? The server has the last word; this colours the outline. */
+export function fits(kind: string, x: number, y: number) {
+  const b = building(kind), ore = new Map<number, number>()
+  let ok = !(kind === 'tank' && game.hasTank), sand = 0
+  for (let n = 0; n < b.size ** 2; n++) {
+    const tx = x + n % b.size, ty = y + Math.floor(n / b.size), l = landAt(tx, ty), old = thingAt(tx, ty), pad = padAt(tx, ty)
+    if (!l) continue
+    if (l.ground <= WET || (b.pad && !pad) || (kind === 'drill' && pad) || (old && !(isFlat(kind) && isFlat(old.kind)))) ok = false
+    if (l.deposit > WOOD && l.deposit !== OIL) ore.set(l.deposit, (ore.get(l.deposit) ?? 0) + 1)
+    else if (!l.deposit && l.ground === SANDY) sand++
+  }
+  if (kind !== 'drill') return { ok, digs: 0, share: 0 }
+  const [digs, tiles] = [...ore].sort((a, c) => c[1] - a[1])[0] ?? [SAND, sand]
+  return { ok: ok && tiles > 0, digs, share: tiles / b.size ** 2 }
 }
 
 /** Asks for whichever of these map pieces we don't have, closest first. */
@@ -219,8 +254,10 @@ export const gather = () => { if (game.tile?.can) link.send({ type: 'gather', x:
 
 // ---- building
 
+function counted() { game.empty = !things.size; game.hasTank = [...things.values()].some(t => t.kind === 'tank') }
+export function startBuilding(tool: Tool = 'pick') { pick(null); game.window = ''; game.building = true; game.tool = tool }
 export function stopBuilding() { game.building = false; game.tool = 'pick'; game.wireFrom = 0 }
-export const build = (list: { kind: string; x: number; y: number; r: number }[]) => { if (list.length) link.send({ type: 'build', list }) }
+export const build = (list: { kind: string; x: number; y: number; r: number; choice?: Choice }[]) => { if (list.length) link.send({ type: 'build', list }) }
 export const layPad = (p: Pad) => link.send({ type: 'pad', ...p })
 export const liftPad = (x: number, y: number) => link.send({ type: 'unpad', x, y })
 export const erase = (list: [number, number][]) => { if (list.length) link.send({ type: 'remove', list }) }

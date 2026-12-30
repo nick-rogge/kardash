@@ -182,6 +182,7 @@ impl World {
 
     // ---- building
 
+    fn has_tank(&self) -> bool { self.factory.things.iter().any(|t| t.kind == Kind::Tank) }
     fn on_pad(&self, x: i32, y: i32) -> bool { self.pads.iter().any(|p| p.has(x, y)) }
 
     /// Can anything at all go here?
@@ -219,6 +220,9 @@ impl World {
         let b = rules.building(p.kind);
         if !self.unlocked(rules, b.era) { return Err(format!("{} opens in the {} era.", b.name, rules.eras[b.era].name)); }
         if self.factory.things.len() >= MAX_THINGS { return Err("This world is full of machines.".into()); }
+        let has_tank = self.has_tank();
+        if p.kind == Kind::Tank && has_tank { return Err("You already have an inventory tank.".into()); }
+        if p.kind != Kind::Tank && !has_tank && self.mode == Mode::Story { return Err(FIRST_TANK.into()); }
         let mut t = Thing::new(p.kind, p.x, p.y, p.r, p.choice.unwrap_or_else(|| default_choice(rules, p.kind)));
         check_choice(rules, p.kind, &t.choice)?;
         t.size = b.size;
@@ -231,7 +235,7 @@ impl World {
             if p.kind == Kind::Drill && pad { return Err("Drills go straight on the ground, not on a pad.".into()); }
             diggable |= drillable(&ground);
         }
-        if p.kind == Kind::Drill && !diggable { return Err("There's nothing here to drill. Put it on stone, clay, sand or ore.".into()); }
+        if p.kind == Kind::Drill && !diggable { return Err("There's nothing here to drill. Put it on an ore deposit or on sand.".into()); }
         // Belts and splitters can be drawn over each other; anything else must be clear.
         let flat = |k: Kind| matches!(k, Kind::Belt | Kind::Splitter);
         let mut replaced = None;
@@ -271,6 +275,7 @@ impl World {
             if self.on_pad(*x, *y) { return Err("That overlaps another pad. Lay it right alongside to extend one.".into()); }
             if self.factory.at.get(&(*x, *y)).is_some_and(|i| self.factory.things[*i].kind == Kind::Drill) { return Err("There's a drill in the way.".into()); }
         }
+        if self.mode == Mode::Story && !self.has_tank() { return Err(FIRST_TANK.into()); }
         self.storage.pay(&rules.pad_cost, tiles.len() as u64).map_err(|_| "Not enough concrete in storage.")?;
         self.clear_trees(&tiles);
         self.pads.push(pad);
@@ -348,16 +353,16 @@ impl World {
         self.unsaved = true;
     }
 
-    /// Notes what each drill is standing on: whatever there's most of.
+    /// Notes what each drill is standing on: whichever deposit there's most of, or sand if there's none.
     fn survey(&mut self) {
         for i in 0..self.factory.things.len() {
             if self.factory.things[i].kind != Kind::Drill { continue; }
             let mut count = BTreeMap::new();
             for (x, y) in self.factory.things[i].tiles() {
                 let t = self.tile(x, y);
-                if drillable(&t) { *count.entry(t.item()).or_insert(0) += 1; }
+                if drillable(&t) { *count.entry((t.deposit != 0, t.item())).or_insert(0) += 1; }
             }
-            self.factory.things[i].ground = count.into_iter().max_by_key(|c| c.1).unwrap_or((0, 0));
+            self.factory.things[i].ground = count.into_iter().max_by_key(|((ore, _), n)| (*ore, *n)).map_or((0, 0), |((_, id), n)| (id, n));
         }
     }
 
@@ -395,11 +400,13 @@ impl World {
 
     fn gather(&mut self, rules: &Rules) {
         let now = self.tick;
+        let has_tank = self.has_tank();
         let ready: Vec<_> = self.players.iter_mut().filter(|(_, p)| p.ready_at <= now).filter_map(|(id, p)| p.wants.take().map(|at| (*id, at))).collect();
         for (player, (x, y)) in ready {
             let t = self.tile(x, y);
             let Some(item) = rules.item(t.item()) else { continue };
             if t.land != 0 || self.mode == Mode::Creative || !self.unlocked(rules, item.era) { continue; }
+            if !has_tank { self.tell(player, json!({ "type": "refused", "text": FIRST_TANK })); continue; }
             let room = self.storage.room(item.id);
             if room == 0 { self.tell(player, json!({ "type": "refused", "text": format!("Your {} tank is full.", item.name.to_lowercase()) })); continue; }
             let mut got = (item.gather as u64).min(room) as u32;
@@ -502,7 +509,7 @@ impl World {
         for x in 14..16 { put(Kind::Belt, x, 2, 0, none); }
         put(Kind::Inlet, 16, 2, 0, none);
         for y in 3..5 { put(Kind::Belt, 8, y, 1, none); }
-        put(Kind::Buffer, 8, 5, 0, none);
+        put(Kind::Buffer, 7, 5, 1, none);
         put(Kind::Sensor, 10, 6, 2, n(20)); // on once the buffer holds 20...
         put(Kind::Not, 12, 7, 0, none);
         put(Kind::Lamp, 13, 5, 0, none);
@@ -524,8 +531,12 @@ impl World {
 
 fn inside(x: i32, y: i32) -> bool { (-EDGE..EDGE).contains(&x) && (-EDGE..EDGE).contains(&y) }
 
+/// Drills work on solid deposits and on open sand, but not on soil or bare rock.
 /// Trees are cut and fluids are pumped, so drills leave those alone.
-fn drillable(t: &Tile) -> bool { !matches!(t.item(), 0 | item::TREE | item::OIL | item::WATER) }
+fn drillable(t: &Tile) -> bool {
+    if t.deposit != 0 { !matches!(t.deposit, item::TREE | item::OIL) } else { t.item() == item::SAND }
+}
+const FIRST_TANK: &str = "Place your inventory tank first. It's free, and it holds everything you own.";
 
 fn in_view(t: &Thing, v: (i32, i32, i32, i32)) -> bool { t.x + t.size > v.0 && t.y + t.size > v.1 && t.x <= v.2 && t.y <= v.3 }
 
@@ -554,6 +565,7 @@ fn check_choice(rules: &Rules, kind: Kind, c: &Choice) -> Result<(), String> {
         Kind::Outlet => c.item == 0 || solid(c.item),
         Kind::Smelter | Kind::Assembler => rules.recipe(c.recipe).is_some_and(|r| r.machine == kind),
         Kind::Splitter => c.sides.iter().all(|s| matches!(*s, 0 | OVERFLOW | NOTHING) || solid(*s)),
+        Kind::Tank => c.send.iter().all(|(id, n)| *id == 0 || (solid(*id) && (1..=50).contains(n))),
         Kind::Clock => (1..=1200).contains(&c.n),
         _ => c.n <= 10_000,
     };

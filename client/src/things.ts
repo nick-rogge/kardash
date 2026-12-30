@@ -3,7 +3,7 @@
 import { ITEM, itemHere, itemPicture, usePen } from './items'
 import { C, INK, PAPER, begin, bolts, box, disc, hazard, isLine, light, outline, placed, poly, ring, solid, stroke, tint, vents, well, type G, type Shape } from './kit'
 
-export interface Choice { item: number; recipe: number; sides: number[]; n: number }
+export interface Choice { item: number; recipe: number; sides: number[]; n: number; send: [number, number][] }
 export interface Thing { id: number; kind: string; x: number; y: number; r: number; size: number; choice: Choice; wires: number[] }
 /** The last state byte from the server and when it came. */
 export interface State { byte: number; at: number }
@@ -12,11 +12,18 @@ export interface Port { side: number; at: number; out: boolean }
 
 export const LOGIC = ['lever', 'sensor', 'clock', 'and', 'or', 'xor', 'not', 'toggle', 'lamp']
 export const SIGNALS = LOGIC.filter(k => k !== 'lamp')
-export const SENDS = ['belt', 'buffer', 'outlet', 'drill', 'smelter', 'assembler']
+export const SENDS = ['belt', 'buffer', 'outlet', 'drill', 'smelter', 'assembler', 'tank']
 export const isFlat = (k: string) => k === 'belt' || k === 'splitter'
 export const MOVE_MS = 250
 export const DX = [1, 0, -1, 0], DY = [0, 1, 0, -1]
-const PAINT: Record<string, string> = { belt: '#59636a', splitter: C.red, buffer: C.cream, outlet: C.orange, inlet: C.teal, drill: C.yellow, smelter: C.red, assembler: C.blue }
+const PAINT: Record<string, string> = { belt: '#59636a', splitter: C.red, buffer: C.cream, outlet: C.orange, inlet: C.teal, drill: C.yellow, smelter: C.red, assembler: C.blue, tank: C.teal }
+/** Where a machine's openings are: one way in opposite one way out, always in the middle of a side. */
+export function portsOf(kind: string, r: number, size: number): Port[] {
+  const at = (size - 1) >> 1, ports: Port[] = []
+  if (SENDS.includes(kind) && kind !== 'belt') ports.push({ side: r, at, out: true })
+  for (const n of kind === 'tank' ? [1, 2, 3] : ['buffer', 'smelter', 'assembler'].includes(kind) ? [2] : []) ports.push({ side: (r + n) % 4, at, out: false })
+  return ports
+}
 
 let g: G
 const plate = (w: number, c: string) => { solid(box(6, 6, w - 12, w - 12, 20), C.dark, 12); solid(box(14, 14, w - 28, w - 28, 14), c, 8) }
@@ -129,6 +136,23 @@ const MACHINES: Record<string, Machine> = {
       if (on && !isLine() && a > 0.97) { g.fillStyle = '#fff7c8'; g.beginPath(); g.arc(117, 172, 9, 0, 7); g.fill() }
     },
     top(on) { solid(box(112, 16, 76, 26, 6), tint(C.blue, -0.28), 10); vents(120, 22, 60, 14, 6); solid(box(222, 28, 46, 30, 6), C.dark, 8); light(236, 43, C.on, on); light(254, 43, C.off, !on); bolts(28, 28, 28, 272, 272, 272) },
+  },
+  // Mostly underground: a sunken collar with a wide lid just showing above the grass.
+  tank: {
+    low() {
+      solid(box(5, 5, 290, 290, 26), '#b9b7ae', 3); well(box(20, 20, 260, 260, 20), '#5c5346')
+      for (const [x, y] of [[46, 46], [254, 46], [46, 254], [254, 254]]) solid(box(x - 15, y - 15, 30, 30, 5), C.dark, 2)
+      solid(ring(150, 150, 128, 16, Math.PI / 16), tint(C.teal, -0.4), 2); well(disc(150, 150, 118), '#1b2b2a')
+    },
+    mid() {},
+    top() {
+      solid(disc(150, 150, 110), C.teal, 5)
+      for (let i = 0; i < 12; i++) placed(150, 150, i * Math.PI / 6, () => solid(box(62, -3, 44, 6, 2), tint(C.teal, -0.2)))
+      solid(disc(150, 150, 60), tint(C.teal, 0.18), 5); solid(disc(150, 150, 47), C.metal, 3, { spin: true })
+      solid(box(116, 143, 68, 14, 5), C.dark, 5); solid(box(143, 116, 14, 68, 5), C.dark, 5); solid(disc(150, 150, 13), C.yellow, 4)
+      for (let i = 0; i < 8; i++) { const a = (i + 0.5) * Math.PI / 4; solid(ring(150 + Math.cos(a) * 101, 150 + Math.sin(a) * 101, 4.5, 6), C.metal, 1) }
+      solid(box(228, 42, 34, 20, 5), C.cream, 4); solid(box(38, 238, 34, 20, 5), C.cream, 4)
+    },
   },
   buffer: {
     low() { plate(M3, C.metal); bolts(30, 30, 270, 30, 30, 270, 270, 270) },
@@ -270,6 +294,6 @@ export function thingPicture(kind: string, size: number) {
   const h = c.getContext('2d')!, z = 176 / (size + 0.16)
   if (kind === 'belt') { drawFlat(h, { kind, r: 0 }, 2, 0, 16, 16, 176, 176, 160, false); return c }
   if (kind === 'splitter') { drawFlat(h, { kind, r: 0 }, 2, 0, 12, 12, 164, 164, 152, false); return c }
-  drawThing(h, { kind, r: 0, size }, kind === 'lamp' ? 1 : 0, SENDS.includes(kind) ? [{ side: 0, at: (size - 1) >> 1, out: true }] : [], 6, 6, z, false, 0, null)
+  drawThing(h, { kind, r: 0, size }, kind === 'lamp' ? 1 : 0, portsOf(kind, 0, size), 6, 6, z, false, 0, null)
   return c
 }
