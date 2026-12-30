@@ -117,9 +117,9 @@ Put Caddy or similar in front for HTTPS. Settings: `HOST`, `PORT`, `GAME_DB`,
 ## The fishing game that was here before
 
 This repo used to hold Reel Chill, a multiplayer fishing game by Michael Deas and Nick.
-Its last version is kept under the tag `reelchill-final`:
+Its last version is still in the history, at commit `819ba7a`:
 
-    git checkout reelchill-final
+    git checkout 819ba7a
 
 Joining a friend's boat by code worked there, so look at `server/src/main.rs` and
-`server/src/boat.rs` in that tag when co-op gets built.
+`server/src/boat.rs` in that commit when co-op gets built.
