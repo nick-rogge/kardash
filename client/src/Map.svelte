@@ -3,8 +3,8 @@
   import { onMount, untrack } from 'svelte'
   import { SIZE, paint } from './draw'
   import { INK, MEASURE, PAPER } from './kit'
-  import { LOGIC, MOVE_MS, portsOf, SIGNALS, DX, DY, beltPoint, beltShadow, drawCargo, drawFlat, drawThing, forget, isFlat, type State, type Thing } from './things'
-  import { EDGE, build, building, cameFrom, camera, chunks, erase, fits, game, goTo, item, join, landAt, layPad, look, map, need, padHas, recipe, select, states, thingAt, things, turnThing, unpick, wire, worthPicking } from './game.svelte'
+  import { LOGIC, MOVE_MS, drawMeter, portsOf, SIGNALS, DX, DY, beltPoint, beltShadow, drawCargo, drawFlat, drawThing, forget, isFlat, type State, type Thing } from './things'
+  import { EDGE, board, build, building, cameFrom, camera, chunks, erase, fits, game, goTo, item, join, landAt, layPad, padAt, pickArea, resizePad, stamp, turnClip, type Pad, look, map, need, note, padHas, recipe, select, states, thingAt, things, turnThing, unpick, wire, worthPicking } from './game.svelte'
 
   let canvas: HTMLCanvasElement
   const MAX = 56
@@ -28,6 +28,8 @@
       map.changed = true
     })
     resize.observe(canvas)
+    // Otherwise the tap that opens a card also presses whatever the card put under the finger.
+    canvas.addEventListener('touchend', e => e.preventDefault(), { passive: false })
     document.fonts?.ready.then(() => { pictures.clear(); forget(); map.changed = true })
 
     let frame = 0
@@ -44,8 +46,9 @@
   })
 
   $effect(() => { void [game.tile, game.turn, game.wireFrom, game.layers.Logistics, game.layers.Machines, game.layers.Logic]; map.changed = true })
-  $effect(() => { void [game.sheet, game.tool, game.building]; path = []; pull = null; map.changed = true })
-  $effect(() => { void game.tool; void game.building; untrack(() => { if (game.aimed) { game.aimed = false; hover = null } }) })
+  $effect(() => { void [game.sheet, game.tool, game.building]; path = []; pull = null; stretch = null; map.changed = true })
+  $effect(() => { void [game.picked, game.meters]; map.changed = true })
+  $effect(() => { void game.tool; void game.building; untrack(() => { rested = ''; if (game.aimed) { game.aimed = false; hover = null } }) })
 
   function glide() {
     const to = camera.goto
@@ -248,6 +251,10 @@
     }
     show(false)
     g.globalAlpha = 1
+    if (z >= 9) for (const id of Object.keys(game.meters)) {
+      const t = things.get(+id)
+      if (t && t.x > left - 1 && t.y > top - 1 && t.x < right && t.y < bottom) drawMeter(g, t.r, padOut([t.id]), px(t.x, left, z), px(t.y, top, z), z, !!sheet)
+    }
     if (wires && (!sheet || game.layers.Logic)) for (const t of things.values()) for (const id of t.wires) {
       const to = things.get(id)
       if (!to || Math.max(t.x, to.x) < left || Math.min(t.x, to.x) > right || Math.max(t.y, to.y) < top || Math.min(t.y, to.y) > bottom) continue
@@ -263,6 +270,7 @@
     show(true) // on top of the wires, so gates stay readable
     g.globalAlpha = 1
   }
+  const padOut = (ids: number[]) => ids.reduce((sum, id) => sum + (game.meters[id] ?? []).reduce((n, m) => n + m[1], 0), 0)
   const layer = (kind: string) => { const g = building(kind).group; return g in game.layers ? g : 'Machines' }
   const RUNS = ['drill', 'smelter', 'assembler']
 
@@ -283,13 +291,20 @@
   /** The tiles covered so far, in order. */
   let path: [number, number][] = []
   let hover: [number, number] | null = null
+  /** The tile where something was just put down: no outline there until the mouse moves on. */
+  let rested = ''
+  const resting = () => !!hover && hover.join() === rested
   const kind = () => typeof game.tool === 'object' ? game.tool.kind : ''
-  const draws = () => game.building && (game.tool === 'pad' || game.tool === 'erase' || kind() === 'belt')
+  /** Tools that drag out a box. */
+  const boxes = () => game.tool === 'pad' || game.tool === 'area' || kind() === 'fence'
+  /** Something is in hand, waiting to be put down. */
+  const holding = () => !!kind() || (game.tool === 'stamp' && !!board.clip)
+  const draws = () => game.building && (boxes() || game.tool === 'erase' || kind() === 'belt')
   const tileAt = (e: PointerEvent): [number, number] => [Math.floor(camera.x + (e.offsetX - width / 2) / camera.zoom), Math.floor(camera.y + (e.offsetY - height / 2) / camera.zoom)]
 
   /** Extends the path to a tile one step at a time, and backs up if you go back over it. */
   function reach([x, y]: [number, number]) {
-    if (game.tool === 'pad') { path = [path[0] ?? [x, y], [x, y]]; return }
+    if (boxes()) { path = [path[0] ?? [x, y], [x, y]]; return }
     if (!path.length) { path.push([x, y]); return }
     for (let guard = 0; guard < 400; guard++) {
       const [a, b] = path[path.length - 1]
@@ -370,19 +385,63 @@
     return true
   }
   function rectangle() {
-    const [[ax, ay], [bx, by]] = path
-    const w = Math.min(64, Math.abs(bx - ax) + 1), h = Math.min(64, Math.abs(by - ay) + 1)
+    const [[ax, ay], [bx, by]] = path, most = game.tool === 'area' ? 512 : 64
+    const w = Math.min(most, Math.abs(bx - ax) + 1), h = Math.min(most, Math.abs(by - ay) + 1)
     return { x: bx < ax ? ax - w + 1 : ax, y: by < ay ? ay - h + 1 : ay, w, h }
   }
-  function finish(mouse: boolean) {
-    if (pull) {
-      const did = letGo()
-      pull = null; path = []
-      if (!did && mouse && kind() === 'belt') turn()
+  /** Fence goes round the edge of the box, wherever there's room. */
+  function posts() {
+    const b = rectangle(), list = []
+    for (let n = 0; n < b.w * b.h; n++) {
+      const i = n % b.w, j = Math.floor(n / b.w), x = b.x + i, y = b.y + j
+      if ((!i || !j || i === b.w - 1 || j === b.h - 1) && !thingAt(x, y) && (landAt(x, y)?.ground ?? 9) > 2) list.push({ kind: 'fence', x, y, r: 0 })
+    }
+    return list
+  }
+
+  // ---- pulling a pad's edges to make it bigger or smaller
+
+  interface Grip { pad: Pad; sx: number; sy: number }
+  let stretch: (Grip & { to: Pad }) | null = null
+  function grips(): Grip[] {
+    if (game.thing || (game.building && game.tool !== 'pick')) return []
+    const at = game.tile, pads = game.sheet ? game.sheet.pads : at && !game.building ? game.pads.filter(p => at.x >= p.x && at.y >= p.y && at.x < p.x + p.w && at.y < p.y + p.h) : []
+    // None where another pad is joined on.
+    return pads.flatMap(pad => [-1, 0, 1].flatMap(sx => [-1, 0, 1].map(sy => ({ pad, sx, sy })))).filter(({ pad: p, sx, sy }) => (sx || sy) && !padAt(p.x + (sx < 0 ? -1 : sx ? p.w : p.w >> 1), p.y + (sy < 0 ? -1 : sy ? p.h : p.h >> 1)))
+  }
+  /** Where a handle sits, in tiles. */
+  const gripAt = ({ pad: p, sx, sy }: Grip, off: number): [number, number] => [p.x + p.w * (sx + 1) / 2 + sx * off, p.y + p.h * (sy + 1) / 2 + sy * off]
+  function grabGrip(e: PointerEvent) {
+    const reachable = e.pointerType === 'mouse' ? 13 : 24
+    const hit = grips().find(k => { const [x, y] = gripAt(k, 14 / camera.zoom); return Math.hypot((x - camera.x) * camera.zoom + width / 2 - e.offsetX, (y - camera.y) * camera.zoom + height / 2 - e.offsetY) < reachable })
+    if (hit) stretch = { ...hit, to: { ...hit.pad } }
+    return !!hit
+  }
+  function stretchTo([x, y]: [number, number]) {
+    const { pad: p, sx, sy, to } = stretch!
+    const side = (s: number, at: number, from: number, long: number): [number, number] => {
+      if (!s) return [from, long]
+      if (s > 0) return [from, Math.max(1, Math.min(64, at - from + 1))]
+      const start = Math.max(from + long - 64, Math.min(at, from + long - 1))
+      return [start, from + long - start]
+    }
+    ;[to.x, to.w] = side(sx, x, p.x, p.w); [to.y, to.h] = side(sy, y, p.y, p.h)
+  }
+
+  function finish(more: boolean) {
+    if (stretch) {
+      const { pad: p, to } = stretch
+      if (p.x !== to.x || p.y !== to.y || p.w !== to.w || p.h !== to.h) resizePad({ ...p }, to)
+      stretch = null
       return
     }
-    // A click that didn't draw anything turns the outline, as it does for machines.
-    if (mouse && kind() === 'belt' && path.length === 1) { path = []; turn(); return }
+    if (game.tool === 'area' && path.length === 2) { pickArea(rectangle(), more); path = []; return }
+    if (kind() === 'fence' && path.length === 2) { build(posts()); rested = path[1].join(); path = []; return }
+    if (pull) {
+      letGo()
+      pull = null; path = []
+      return
+    }
     if (game.tool === 'pad' && path.length === 2) layPad(rectangle())
     else if (game.tool === 'erase') erase(path)
     else if (kind() === 'belt') build(belts())
@@ -398,6 +457,13 @@
       ghosts(g, add, left, top, z, 0.8)
       return
     }
+    if (stretch) return sized(g, stretch.to, left, top, z)
+    for (const k of grips()) {
+      const [x, y] = gripAt(k, 14 * dpr / z), s = 6 * dpr
+      g.fillStyle = '#fff'; g.strokeStyle = '#1c5fa8'; g.lineWidth = 2.5 * dpr
+      g.beginPath(); g.roundRect((x - left) * z - s, (y - top) * z - s, 2 * s, 2 * s, 2 * dpr); g.fill(); g.stroke()
+    }
+    if (game.building && (game.tool === 'area' || game.tool === 'stamp')) group(g, left, top, z)
     if (!path.length && z >= 9) for (const t of ends()) {
       const [x, y] = ahead(t)
       if (x < left - 1 || y < top - 1 || x > left + canvas.width / z || y > top + canvas.height / z) continue
@@ -405,21 +471,23 @@
       placedArrow(g, px(x, left, z) + z / 2, px(y, top, z) + z / 2, t.r, Math.max(z * 0.3, 9 * dpr))
     }
     if (!game.building) return
-    if (path.length && game.tool === 'pad') {
-      const p = rectangle(), x = px(p.x, left, z), y = px(p.y, top, z)
-      g.fillStyle = 'rgba(255,255,255,.45)'; g.fillRect(x, y, p.w * z, p.h * z)
-      g.strokeStyle = '#17242c'; g.lineWidth = 2 * dpr; g.strokeRect(x, y, p.w * z, p.h * z)
-      const label = `${p.w} × ${p.h}`
-      g.font = `600 ${20 * dpr}px "Barlow Condensed", sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'
-      const cx = x + p.w * z / 2, cy = Math.max(90 * dpr, y - 20 * dpr), wide = g.measureText(label).width + 18 * dpr
-      g.fillStyle = '#1d2620'; g.fillRect(cx - wide / 2, cy - 15 * dpr, wide, 30 * dpr)
-      g.fillStyle = '#fff'; g.fillText(label, cx, cy + dpr)
-    } else if (path.length && game.tool === 'erase') {
+    if (path.length && game.tool === 'pad') sized(g, rectangle(), left, top, z)
+    else if (path.length && game.tool === 'area') {
+      const b = rectangle()
+      g.fillStyle = 'rgba(28,95,168,.16)'; g.fillRect(px(b.x, left, z), px(b.y, top, z), b.w * z, b.h * z)
+      g.setLineDash([8 * dpr, 6 * dpr]); g.strokeStyle = '#1c5fa8'; g.lineWidth = 2 * dpr; g.strokeRect(px(b.x, left, z), px(b.y, top, z), b.w * z, b.h * z); g.setLineDash([])
+    } else if (path.length && kind() === 'fence') {
+      const list = posts(), has = new Set(list.map(p => `${p.x},${p.y}`)), near = (x: number, y: number) => has.has(`${x},${y}`) || thingAt(x, y)?.kind === 'fence'
+      g.globalAlpha = 0.75
+      for (const p of list) drawThing(g, { ...p, size: 1 }, 0, [0, 1, 2, 3].filter(s => near(p.x + DX[s], p.y + DY[s])).map(side => ({ side, at: 0, out: false })), px(p.x, left, z), px(p.y, top, z), z, !!game.sheet, 0, null)
+      g.globalAlpha = 1
+    }
+    else if (path.length && game.tool === 'erase') {
       g.fillStyle = 'rgba(217,66,31,.55)'
       for (const [x, y] of path) g.fillRect(px(x, left, z), px(y, top, z), z, z)
     } else if (path.length) {
       ghosts(g, belts(), left, top, z, 0.75)
-    } else if (hover && kind()) {
+    } else if (hover && kind() && !resting()) {
       const [x, y] = corner(hover)
       g.globalAlpha = 0.7
       const t = { kind: kind(), r: game.turn, size: building(kind()).size }
@@ -430,6 +498,51 @@
     }
     const from = things.get(game.wireFrom)
     if (from) { g.strokeStyle = '#1a8f4e'; g.lineWidth = 3 * dpr; g.strokeRect(px(from.x, left, z), px(from.y, top, z), z, z) }
+  }
+  /** A pad being laid or resized, with its size. */
+  function sized(g: CanvasRenderingContext2D, p: Pad, left: number, top: number, z: number) {
+    const x = px(p.x, left, z), y = px(p.y, top, z)
+    g.fillStyle = 'rgba(255,255,255,.45)'; g.fillRect(x, y, p.w * z, p.h * z)
+    g.strokeStyle = '#17242c'; g.lineWidth = 2 * dpr; g.strokeRect(x, y, p.w * z, p.h * z)
+    const label = `${p.w} × ${p.h}`
+    g.font = `600 ${20 * dpr}px "Barlow Condensed", sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'
+    const cx = x + p.w * z / 2, cy = Math.max(90 * dpr, y - 20 * dpr), wide = g.measureText(label).width + 18 * dpr
+    g.fillStyle = '#1d2620'; g.fillRect(cx - wide / 2, cy - 15 * dpr, wide, 30 * dpr)
+    g.fillStyle = '#fff'; g.fillText(label, cx, cy + dpr)
+  }
+  /** Which parts of the group in hand don't fit here. Worked out again only when it moves. */
+  let checked = { key: '', bad: new Set<number>(), pads: new Set<number>() }
+  function check(x: number, y: number) {
+    const c = board.clip!, key = `${x},${y},${board.version},${things.size},${game.pads.length}`
+    if (checked.key === key) return checked
+    const ids = new Set(c.moving ? c.things.map(t => t.id) : []), gone = c.moving ? c.pads.map(p => p.from) : []
+    const stay = game.pads.filter(p => !gone.some(f => f[0] === p.x && f[1] === p.y)), inside = (p: Pad, tx: number, ty: number) => tx >= p.x && ty >= p.y && tx < p.x + p.w && ty < p.y + p.h
+    const old = (tx: number, ty: number) => stay.some(p => inside(p, tx, ty)), onPad = (tx: number, ty: number) => old(tx, ty) || c.pads.some(p => inside(p, tx - x, ty - y))
+    checked = { key, bad: new Set(c.things.flatMap((t, n) => fits(t.kind, t.x + x, t.y + y, { ids, onPad }).ok ? [] : [n])), pads: new Set() }
+    c.pads.forEach((p, n) => { for (let k = 0; k < p.w * p.h; k++) { const tx = x + p.x + k % p.w, ty = y + p.y + Math.floor(k / p.w), l = landAt(tx, ty); if (old(tx, ty) || (l && (l.ground <= 2 || l.deposit > 1))) { checked.pads.add(n); break } } })
+    return checked
+  }
+  /** What's highlighted, or the group in hand. */
+  function group(g: CanvasRenderingContext2D, left: number, top: number, z: number) {
+    const c = game.tool === 'stamp' ? board.clip : null
+    if (!c || c.moving) {
+      const mark = (x: number, y: number, w: number, h: number) => { g.fillStyle = 'rgba(40,120,220,.28)'; g.fillRect(px(x, left, z), px(y, top, z), w * z, h * z); g.strokeStyle = '#1c5fa8'; g.lineWidth = 2 * dpr; g.strokeRect(px(x, left, z), px(y, top, z), w * z, h * z) }
+      for (const p of game.picked.pads) mark(p.x, p.y, p.w, p.h)
+      for (const id of game.picked.ids) { const t = things.get(id); if (t) mark(t.x, t.y, t.size, t.size) }
+    }
+    if (!c || !hover || resting()) return
+    const [x, y] = corner(hover), { bad, pads } = check(x, y), ok = !bad.size && !pads.size
+    c.pads.forEach((p, n) => { g.fillStyle = pads.has(n) ? 'rgba(217,66,31,.45)' : 'rgba(225,224,218,.7)'; g.fillRect(px(p.x + x, left, z), px(p.y + y, top, z), p.w * z, p.h * z); g.strokeStyle = '#17242c'; g.lineWidth = dpr; g.strokeRect(px(p.x + x, left, z), px(p.y + y, top, z), p.w * z, p.h * z) })
+    c.things.forEach((t, n) => {
+      const ax = px(t.x + x, left, z), ay = px(t.y + y, top, z)
+      g.globalAlpha = 0.7
+      if (isFlat(t.kind)) drawFlat(g, t, (t.r + 2) % 4, 0, ax, ay, px(t.x + x + 1, left, z), px(t.y + y + 1, top, z), z, !!game.sheet)
+      else drawThing(g, t, 0, portsOf(t.kind, t.r, t.size), ax, ay, z, !!game.sheet, z < 9 ? 0 : makes(t), null)
+      g.globalAlpha = 1
+      if (bad.has(n)) { g.fillStyle = 'rgba(217,66,31,.5)'; g.fillRect(ax, ay, t.size * z, t.size * z) }
+    })
+    g.strokeStyle = '#fff'; g.lineWidth = 5 * dpr; g.strokeRect(px(x, left, z), px(y, top, z), c.w * z, c.h * z)
+    g.strokeStyle = ok ? '#1a8f4e' : '#d9421f'; g.lineWidth = 2.5 * dpr; g.strokeRect(px(x, left, z), px(y, top, z), c.w * z, c.h * z)
   }
   function ghosts(g: CanvasRenderingContext2D, list: { kind: string; x: number; y: number; r: number }[], left: number, top: number, z: number, alpha: number) {
     g.globalAlpha = alpha
@@ -467,7 +580,7 @@
     g.fillStyle = '#fff'; g.fillText(label, cx, cy + dpr)
   }
   /** Bigger things are centred on the finger. */
-  const corner = ([x, y]: [number, number]): [number, number] => { const m = (building(kind()).size - 1) >> 1; return [x - m, y - m] }
+  const corner = ([x, y]: [number, number]): [number, number] => { if (game.tool === 'stamp') return [x - ((board.clip?.w ?? 1) >> 1), y - ((board.clip?.h ?? 1) >> 1)]; const m = (building(kind()).size - 1) >> 1; return [x - m, y - m] }
 
   function tap(at: [number, number], mouse: boolean) {
     if (!game.building || game.tool === 'pick') {
@@ -475,26 +588,30 @@
       return select(...at)
     }
     if (game.tool === 'wire') return wire(thingAt(...at))
-    if (mouse) return turn()
+    if (!holding()) return
+    if (mouse) { hover = at; return place() }
     // By touch, a tap puts the outline down. Tapping it again turns it, and Place builds it.
-    const [x, y] = hover ? corner(hover) : [0, 0], size = building(kind()).size
-    if (hover && game.aimed && at[0] >= x && at[1] >= y && at[0] < x + size && at[1] < y + size) return turn()
+    const [x, y] = hover ? corner(hover) : [0, 0], [w, h] = kind() ? [building(kind()).size, building(kind()).size] : [board.clip!.w, board.clip!.h]
+    if (hover && game.aimed && at[0] >= x && at[1] >= y && at[0] < x + w && at[1] < y + h) return turn()
     hover = at
     game.aimed = true
   }
-  const turn = (by = 1) => { game.turn = (game.turn + by + 4) % 4; map.changed = true }
+  export function turn(by = 1) { rested = ''; if (game.tool === 'stamp') turnClip(by); else game.turn = (game.turn + by + 4) % 4; map.changed = true }
   /** Builds what's outlined, where it's outlined. */
   export function place() {
-    if (!hover || typeof game.tool !== 'object' || game.far) return
+    if (!hover || !holding() || game.far) return
+    if (game.tool === 'stamp') { const at = corner(hover), c = check(...at); if (!c.bad.size && !c.pads.size) { rested = hover.join(); stamp(...at) } else { note('Something in the group doesn\'t fit there.'); return }; if (game.aimed) { game.aimed = false; hover = null }; map.changed = true; return }
+    if (typeof game.tool !== 'object') return
     const [x, y] = corner(hover), { kind, choice } = game.tool
     if (kind === 'tank' && fits(kind, x, y).ok) { game.tool = 'pick'; if (!game.sheet) game.building = false }
+    rested = hover.join()
     build([{ kind, x, y, r: game.turn, choice: choice && $state.snapshot(choice) as typeof choice }])
     if (game.aimed) { game.aimed = false; hover = null }
     map.changed = true
   }
   /** Turns the outline, or else the thing that's picked or under the mouse. */
   export function turnHere(by: number) {
-    if (kind()) return turn(by)
+    if (holding()) return turn(by)
     const t = game.thing ?? (hover && thingAt(...hover))
     if (t && !(SIGNALS.includes(t.kind) && t.kind !== 'sensor')) for (let n = by < 0 ? 3 : 1; n--;) turnThing(t.id)
   }
@@ -552,26 +669,31 @@
   function down(e: PointerEvent) {
     const mouse = e.pointerType === 'mouse'
     if (mouse) hover = tileAt(e)
-    if (mouse && (e.button === 2 || (e.button === 0 && e.ctrlKey))) return place()
+    if (mouse && (e.button === 2 || (e.button === 0 && e.ctrlKey))) { if (holding()) turn(); return }
     if (mouse && e.button > 1) return
     canvas.setPointerCapture(e.pointerId)
+    canvas.focus({ preventScroll: true })
     if (!fingers.size) moved = 0
     fingers.set(e.pointerId, { x: e.offsetX, y: e.offsetY })
     camera.goto = null
     // One finger draws; a second means they want to move the map instead.
-    path = []; pull = null
-    if (fingers.size === 1 && e.button === 0 && !game.far && grab(tileAt(e))) { drawing = true; map.changed = true }
+    path = []; pull = null; stretch = null
+    if (fingers.size === 1 && e.button === 0 && !game.far && (grabGrip(e) || grab(tileAt(e)))) { drawing = true; map.changed = true }
     else if (draws() && fingers.size === 1 && e.button === 0 && !game.far) { drawing = true; reach(tileAt(e)); map.changed = true }
     else drawing = false
   }
   function move(e: PointerEvent) {
     const was = fingers.get(e.pointerId)
     if (!was) {
-      if (e.pointerType === 'mouse') { hover = tileAt(e); if (game.building) map.changed = true }
+      if (e.pointerType === 'mouse') {
+        hover = tileAt(e)
+        // In a frame, keys only arrive once the game has the page's attention.
+        if (game.building) { map.changed = true; if (!document.hasFocus()) { window.focus(); canvas.focus({ preventScroll: true }) } }
+      }
       return
     }
     if (e.pointerType === 'mouse') hover = tileAt(e)
-    if (drawing) { if (pull) tug(tileAt(e)); else reach(tileAt(e)); fingers.set(e.pointerId, { x: e.offsetX, y: e.offsetY }); map.changed = true; return }
+    if (drawing) { if (stretch) stretchTo(tileAt(e)); else if (pull) tug(tileAt(e)); else reach(tileAt(e)); fingers.set(e.pointerId, { x: e.offsetX, y: e.offsetY }); map.changed = true; return }
     const at = { x: e.offsetX, y: e.offsetY }
     const other = [...fingers].find(([id]) => id !== e.pointerId)?.[1]
     const share = other ? 0.5 : 1
@@ -590,7 +712,7 @@
     const had = fingers.delete(e.pointerId)
     if (drawing) {
       drawing = false
-      if (e.type === 'pointercancel') { path = []; pull = null } else finish(e.pointerType === 'mouse')
+      if (e.type === 'pointercancel') { path = []; pull = null; stretch = null } else finish(e.shiftKey)
       map.changed = true
       return
     }
@@ -611,7 +733,7 @@
     if (go) { camera.x += go[0]; camera.y += go[1]; camera.goto = null; map.changed = true }
     else if (name === '+' || name === '=') zoomAt(width / 2, height / 2, 1.25)
     else if (name === '-') zoomAt(width / 2, height / 2, 0.8)
-    else if (name === 'Enter') { if (kind()) place(); else select(Math.floor(camera.x), Math.floor(camera.y)) }
+    else if (name === 'Enter') { if (holding()) place(); else select(Math.floor(camera.x), Math.floor(camera.y)) }
     else return false
     return true
   }

@@ -54,6 +54,9 @@ pub struct Building {
     /// Must stand on a concrete pad.
     pub pad: bool,
     pub cost: Cost,
+    /// Kilowatts it needs to run.
+    #[serde(default)]
+    pub power: u32,
     pub about: String,
 }
 

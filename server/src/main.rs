@@ -225,7 +225,7 @@ async fn leave(app: &App, room: &SharedRoom, player: i64, conn: u64) {
 // ---- one browser
 
 async fn ws(upgrade: WebSocketUpgrade, State(app): State<Shared>) -> impl IntoResponse {
-    upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| browser(socket, app))
+    upgrade.max_message_size(512 * 1024).on_upgrade(move |socket| browser(socket, app))
 }
 
 async fn browser(socket: WebSocket, app: Shared) {

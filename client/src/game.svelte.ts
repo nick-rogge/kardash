@@ -5,21 +5,26 @@ import { SIDE, SIZE, paintWorld, type Chunk } from './draw'
 import { DX, DY, SENDS, isFlat, portsOf, type Choice, type Port, type State, type Thing } from './things'
 
 export interface Item { id: number; name: string; symbol: string; color: string; era: number; group: string; gather: number; fluid?: boolean }
-export interface Building { kind: string; name: string; group: string; size: number; era: number; pad: boolean; cost: Record<number, number>; about: string }
+export interface Building { kind: string; name: string; group: string; size: number; era: number; pad: boolean; cost: Record<number, number>; power: number; about: string }
 export interface Recipe { id: number; machine: string; in: Record<number, number>; out: [number, number]; ticks: number }
 interface Rules {
   eras: { name: string; goal: string }[]; era: number; blueprint: { era: number; needs: string }
   tank: number; pad_cost: Record<number, number>; items: Item[]; buildings: Building[]; recipes: Recipe[]
 }
 /** What a thing is doing right now, as of the last look. */
-export interface Live { id: number; stock: [number, number][]; out: [number, number]; held: number; on: boolean; working: boolean; total: number; ground: [number, number] }
+export interface Live { id: number; stock: [number, number][]; out: [number, number]; held: number; on: boolean; working: boolean; total: number; ground: [number, number]; stats: Stats }
+/** Each pair is what it manages now and the most it could, a minute. */
+export interface Stats { in: [number, number] | null; out: [number, number] | null; made: [number, number] | null; loaded: [number, number, number][]; cap: number; power: number }
 export interface TileInfo { x: number; y: number; ground: number; item: number; left: number | null; can: boolean; abroad: boolean; pad: boolean; thing: Live | null }
 export interface Pad { x: number; y: number; w: number; h: number }
 /** Pads that touch, treated as one, with the box around them. */
 export interface Sheet { pads: Pad[]; x0: number; y0: number; x1: number; y1: number }
 /** What a tap on the map does while building. */
-export type Tool = 'pick' | 'erase' | 'wire' | 'pad' | { kind: string; choice?: Choice }
-export const TABS = ['Extraction', 'Production', 'Logistics', 'Power', 'Logic', 'General']
+export type Tool = 'pick' | 'erase' | 'wire' | 'pad' | 'area' | 'stamp' | { kind: string; choice?: Choice }
+export const TABS = ['Extraction', 'Production', 'Logistics', 'Power', 'Logic', 'Building', 'General']
+/** A copied or lifted group, laid out from its own top left corner. */
+export interface Clip { things: Omit<Thing, 'wires'>[]; pads: (Pad & { from: [number, number] })[]; wires: [number, number][]; w: number; h: number; moving: boolean }
+export const board = { clip: null as Clip | null, version: 0 }
 
 export const game = $state({
   online: false,
@@ -41,6 +46,9 @@ export const game = $state({
   tab: 'Production',
   aimed: false, // by touch, an outline is waiting to be turned or placed
   hasTank: false,
+  picked: { ids: [] as number[], pads: [] as Pad[] }, // what the highlight tool has hold of
+  hasClip: false,
+  meters: {} as Record<number, [number, number][]>, // what leaves pads: belt, then item and how many a minute
   turn: 0,
   wireFrom: 0,
   sheet: null as Sheet | null,
@@ -87,7 +95,7 @@ export function join(t: Thing): Join {
     const sides = [1, 3].map(n => (t.r + n) % 4).filter(side => fed(side))
     if (!fed(j.from) && sides.length === 1) j.from = sides[0]
   } else if (t.kind !== 'splitter') {
-    j.ports = portsOf(t.kind, t.r, t.size)
+    j.ports = t.kind === 'fence' ? [0, 1, 2, 3].filter(side => thingAt(...beside(t, side, 0))?.kind === 'fence').map(side => ({ side, at: 0, out: false })) : portsOf(t.kind, t.r, t.size)
   }
   joins.set(t.id, j)
   return j
@@ -143,13 +151,17 @@ const link = connect({
     else if (m.type === 'pads') { setPads(m.pads); map.changed = true }
     else if (m.type === 'things') {
       for (const id of m.gone) { const t = things.get(id); if (t) mark(t, false); things.delete(id); states.delete(id) }
-      for (const t of m.things) { const old = things.get(t.id); if (old) mark(old, false); things.set(t.id, t); mark(t, true) }
+      // All off the map before any go back, because a moved group can land on its own old tiles.
+      for (const t of m.things) { const old = things.get(t.id); if (old) mark(old, false) }
+      for (const t of m.things) { things.set(t.id, t); mark(t, true) }
+      if (m.gone.length && game.picked.ids.length) game.picked.ids = game.picked.ids.filter(id => things.has(id))
       if (game.thing) { const t = things.get(game.thing.id); if (t) game.thing = t; else pick(null) }
       else if (game.tile) game.thing = thingAt(game.tile.x, game.tile.y) ?? null // picked just before it was built
       if (!things.has(game.wireFrom)) game.wireFrom = 0
       counted()
       map.changed = true
     }
+    else if (m.type === 'meters') { game.meters = Object.fromEntries(m.list); map.changed = true }
     else if (m.type === 'example') camera.goto = { x: m.x, y: m.y, zoom: Math.min(34, innerWidth / 20) }
     else if (m.type === 'refused') note(m.text)
     else if (m.type === 'found') {
@@ -202,13 +214,13 @@ export function worthPicking(x: number, y: number) {
   return creative() ? l.deposit > WOOD : l.deposit > 0 || !SOIL.includes(l.ground)
 }
 /** Would this fit here? The server has the last word; this colours the outline. */
-export function fits(kind: string, x: number, y: number) {
+export function fits(kind: string, x: number, y: number, group?: { ids: Set<number>; onPad: (x: number, y: number) => boolean }) {
   const b = building(kind), ore = new Map<number, number>()
-  let ok = !(kind === 'tank' && game.hasTank), sand = 0
+  let ok = !(kind === 'tank' && game.hasTank && !group), sand = 0
   for (let n = 0; n < b.size ** 2; n++) {
-    const tx = x + n % b.size, ty = y + Math.floor(n / b.size), l = landAt(tx, ty), old = thingAt(tx, ty), pad = padAt(tx, ty)
+    const tx = x + n % b.size, ty = y + Math.floor(n / b.size), l = landAt(tx, ty), there = thingAt(tx, ty), old = there && !group?.ids.has(there.id) ? there : undefined, pad = group ? group.onPad(tx, ty) : padAt(tx, ty)
     if (!l) continue
-    if (l.ground <= WET || (b.pad && !pad) || (kind === 'drill' && pad) || (old && !(isFlat(kind) && isFlat(old.kind)))) ok = false
+    if (l.ground <= WET || (b.pad && !pad) || (kind === 'drill' && pad) || (old && !(!group && isFlat(kind) && isFlat(old.kind)))) ok = false
     if (l.deposit > WOOD && l.deposit !== OIL) ore.set(l.deposit, (ore.get(l.deposit) ?? 0) + 1)
     else if (!l.deposit && l.ground === SANDY) sand++
   }
@@ -256,13 +268,88 @@ export const gather = () => { if (game.tile?.can) link.send({ type: 'gather', x:
 
 function counted() { game.empty = !things.size; game.hasTank = [...things.values()].some(t => t.kind === 'tank') }
 export function startBuilding(tool: Tool = 'pick') { pick(null); game.window = ''; game.building = true; game.tool = tool }
-export function stopBuilding() { game.building = false; game.tool = 'pick'; game.wireFrom = 0 }
+export function stopBuilding() { dropPicked(); game.building = false; game.tool = 'pick'; game.wireFrom = 0 }
 export const build = (list: { kind: string; x: number; y: number; r: number; choice?: Choice }[]) => { if (list.length) link.send({ type: 'build', list }) }
+export const flick = (t: Thing) => link.send({ type: 'switch', id: t.id, on: !!t.off })
+export const resizePad = (p: Pad, to: Pad) => link.send({ type: 'resize', x: p.x, y: p.y, to })
 export const layPad = (p: Pad) => link.send({ type: 'pad', ...p })
 export const liftPad = (x: number, y: number) => link.send({ type: 'unpad', x, y })
 export const erase = (list: [number, number][]) => { if (list.length) link.send({ type: 'remove', list }) }
 export const turnThing = (id: number) => link.send({ type: 'turn', id })
 export const choose = (t: Thing, change: Partial<Choice>) => link.send({ type: 'choose', id: t.id, choice: { ...$state.snapshot(t.choice), ...change } })
+// ---- highlighted groups
+
+const MOST = 2000
+const corner = (p: Pad): [number, number] => [p.x, p.y]
+export const anyPicked = () => game.picked.ids.length + game.picked.pads.length > 0
+export function dropPicked() { game.picked = { ids: [], pads: [] }; map.changed = true }
+/** Highlights everything a box touches, and the pads that are all inside it. */
+export function pickArea(b: Pad, more: boolean) {
+  const ids = new Set(more ? game.picked.ids : []), pads = more ? $state.snapshot(game.picked.pads) : []
+  if (b.w === 1 && b.h === 1) { // a click: one thing, or a pad with all that's on it
+    const t = thingAt(b.x, b.y), s = t || game.sheet ? undefined : sheets().find(s => padHas(s, b.x, b.y))
+    if (t) { if (more && ids.has(t.id)) ids.delete(t.id); else ids.add(t.id) }
+    else if (s) {
+      for (const p of s.pads) if (!pads.some(q => q.x === p.x && q.y === p.y)) pads.push({ ...p })
+      for (const t of things.values()) if (padHas(s, t.x, t.y)) ids.add(t.id)
+    }
+  } else {
+    for (const t of things.values()) if (t.x + t.size > b.x && t.y + t.size > b.y && t.x < b.x + b.w && t.y < b.y + b.h) ids.add(t.id)
+    if (!game.sheet) for (const p of game.pads) if (p.x >= b.x && p.y >= b.y && p.x + p.w <= b.x + b.w && p.y + p.h <= b.y + b.h && !pads.some(q => q.x === p.x && q.y === p.y)) pads.push({ ...p })
+  }
+  if (ids.size > MOST) note(`That's a lot. The most you can highlight is ${MOST.toLocaleString()} things.`)
+  game.picked = { ids: [...ids].slice(0, MOST), pads }
+  map.changed = true
+}
+/** Picks up the highlighted group, to put down as a copy or to move. */
+export function lift(moving: boolean) {
+  // There's only ever one inventory tank, so a copy leaves it out.
+  const list = game.picked.ids.map(id => things.get(id)!).filter(t => t && (moving || t.kind !== 'tank')), pads = $state.snapshot(game.picked.pads)
+  if (!list.length && !pads.length) return
+  // Tank first, so there's somewhere to pay from.
+  list.sort((a, b) => +(b.kind === 'tank') - +(a.kind === 'tank'))
+  const x0 = Math.min(...list.map(t => t.x), ...pads.map(p => p.x)), y0 = Math.min(...list.map(t => t.y), ...pads.map(p => p.y))
+  const x1 = Math.max(...list.map(t => t.x + t.size), ...pads.map(p => p.x + p.w)), y1 = Math.max(...list.map(t => t.y + t.size), ...pads.map(p => p.y + p.h))
+  const place = new Map(list.map((t, n) => [t.id, n]))
+  board.clip = {
+    moving, w: x1 - x0, h: y1 - y0,
+    things: list.map(t => ({ id: t.id, kind: t.kind, x: t.x - x0, y: t.y - y0, r: t.r, size: t.size, choice: t.choice })),
+    pads: pads.map(p => ({ x: p.x - x0, y: p.y - y0, w: p.w, h: p.h, from: corner(p) })),
+    wires: list.flatMap((t, n) => t.wires.filter(w => place.has(w)).map(w => [n, place.get(w)!] as [number, number])),
+  }
+  board.version++
+  game.hasClip = true; game.building = true; game.tool = 'stamp'
+}
+/** A quarter turn clockwise. */
+export function turnClip(by: number) {
+  const c = board.clip
+  if (c) for (let n = (by + 4) % 4; n--;) {
+    for (const t of c.things) [t.x, t.y, t.r] = [c.h - t.y - t.size, t.x, (t.r + 1) % 4]
+    for (const p of c.pads) [p.x, p.y, p.w, p.h] = [c.h - p.y - p.h, p.x, p.h, p.w]
+    ;[c.w, c.h] = [c.h, c.w]
+  }
+  board.version++; map.changed = true
+}
+export function clipCost() {
+  const sum: Record<number, number> = {}, add = (c: Record<number, number>, n: number) => { for (const [id, k] of Object.entries(c)) sum[+id] = (sum[+id] ?? 0) + k * n }
+  for (const t of board.clip?.things ?? []) add(building(t.kind).cost, 1)
+  for (const p of board.clip?.pads ?? []) add(game.rules!.pad_cost, p.w * p.h)
+  return sum
+}
+export function stamp(x: number, y: number) {
+  const c = board.clip
+  if (!c) return
+  const pads = c.pads.map(p => ({ x: p.x + x, y: p.y + y, w: p.w, h: p.h }))
+  if (!c.moving) return link.send({ type: 'paste', pads, things: c.things.map(t => ({ kind: t.kind, x: t.x + x, y: t.y + y, r: t.r, choice: t.choice })), wires: c.wires })
+  link.send({ type: 'move', pads: pads.map((p, n) => [c.pads[n].from, p]), things: c.things.map(t => ({ id: t.id, x: t.x + x, y: t.y + y, r: t.r })) })
+  board.clip = null; game.hasClip = false
+  game.tool = 'area'; dropPicked()
+}
+export function demolish() {
+  if (anyPicked()) link.send({ type: 'demolish', ids: $state.snapshot(game.picked.ids), pads: game.picked.pads.map(corner) })
+  dropPicked()
+}
+
 export const example = () => link.send({ type: 'example' })
 export function wire(to: Thing | undefined) {
   if (!to) game.wireFrom = 0
@@ -289,7 +376,7 @@ export const padHas = (s: Sheet, x: number, y: number) => s.pads.some(p => x >= 
 function setPads(pads: Pad[]) {
   game.pads = pads
   const open = game.sheet
-  if (open) game.sheet = sheets().find(s => padHas(s, open.pads[0].x, open.pads[0].y)) ?? null
+  if (open) game.sheet = sheets().find(s => open.pads.some(p => padHas(s, p.x + (p.w >> 1), p.y + (p.h >> 1)))) ?? null
 }
 export function openSheet(s: Sheet) {
   stopBuilding(); pick(null)

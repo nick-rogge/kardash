@@ -5,7 +5,7 @@
   import ThingCard from './ThingCard.svelte'
   import Tools from './Tools.svelte'
   import Window from './Window.svelte'
-  import { closeSheet, creative, example, find, game, gather, item, leaveWorld, liftPad, newWorld, openSheet, openWorld, padHas, sheets, startBuilding, stopBuilding, TABS, unpick } from './game.svelte'
+  import { anyPicked, board, closeSheet, demolish, dropPicked, erase, lift, things, creative, example, find, game, gather, item, leaveWorld, liftPad, newWorld, openSheet, openWorld, padHas, sheets, startBuilding, stopBuilding, TABS, unpick } from './game.svelte'
 
   const GROUND = ['Deep sea', 'Shallow sea', 'Fresh water', 'Sand', 'Grassland', 'Dry earth', 'Rock', 'Snow']
   let seed = $state(''), mode = $state('creative')
@@ -27,17 +27,38 @@
     const all = sheets()
     if (!locked && all.length === 1) openSheet(all[0]); else game.window = 'blueprint'
   }
+  /** Everything leaving a pad, added up by item. */
+  const leaving = $derived.by(() => {
+    const sum = new globalThis.Map<number, number>()
+    if (pad) for (const [id, list] of Object.entries(game.meters)) { const t = things.get(+id); if (t && padHas(pad, t.x, t.y)) for (const [i, n] of list) sum.set(i, (sum.get(i) ?? 0) + n) }
+    return [...sum]
+  })
+  /** The key pressed, even where a typing helper or another alphabet hides the letter. */
+  function pressed(e: KeyboardEvent) {
+    if (/^[!-~]$/.test(e.key)) return e.key.toLowerCase()
+    if (e.key.length > 1 && !['Process', 'Unidentified', 'Dead'].includes(e.key)) return e.key
+    return e.code.replace(/^(Key|Digit|Numpad)(?=.$)/, '').toLowerCase().replace('escape', 'Escape')
+  }
+  /** A setting that was just changed shouldn't go on catching keys. */
+  function settled(e: Event) { if (e.target instanceof HTMLSelectElement || (e.target instanceof HTMLInputElement && e.target.type === 'number')) e.target.blur() }
   function keys(e: KeyboardEvent) {
-    if (!game.world || game.window || e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.ctrlKey || e.metaKey) return
+    if (!game.world || game.window || e.target instanceof HTMLInputElement || (e.target instanceof HTMLSelectElement && e.key !== 'Escape') || e.altKey) return
+    const key = pressed(e)
+    if (e.ctrlKey || e.metaKey) {
+      if (key === 'c' && game.tool === 'area' && anyPicked()) { lift(false); e.preventDefault() }
+      if (key === 'v' && board.clip) { game.building = true; game.tool = 'stamp'; e.preventDefault() }
+      return
+    }
     // Buttons keep Enter and Space for themselves.
     if (e.key === 'Enter' && e.target instanceof HTMLButtonElement) return
-    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key
     if (map?.nudge(key)) return e.preventDefault()
     if (game.far && key !== 'm' && key !== 'Escape') return
     const tab = TABS[+key - 1]
     if (tab) { if (!game.building) startBuilding(); game.tab = tab }
-    if (key === 'c') startBuilding({ kind: 'belt' })
-    if (key === 'v') startBuilding('wire')
+    if (key === 'c') { startBuilding({ kind: 'belt' }); game.tab = 'Logistics' }
+    if (key === 'v') { startBuilding('wire'); game.tab = 'Logic' }
+    if (key === 'h') startBuilding('area')
+    if (key === 'Delete' || key === 'Backspace') { if (game.tool === 'area') demolish(); else if (game.thing) erase([[game.thing.x, game.thing.y]]) }
     if (key === 'x') startBuilding('erase')
     if (key === 'q') map?.copy()
     if (key === 'g') gather()
@@ -45,7 +66,7 @@
     if (key === 'r') map?.turnHere(e.shiftKey ? -1 : 1)
     if (key === 'b' && !game.building) startBuilding()
     if (key === 'm' && !game.sheet) map?.toggleFar()
-    if (e.key === 'Escape') { if (game.tool !== 'pick') game.tool = 'pick'; else if (game.tile) unpick(); else if (game.sheet) closeSheet(); else stopBuilding() }
+    if (key === 'Escape') { if (game.tool !== 'pick') { game.tool = 'pick'; game.wireFrom = 0; dropPicked() } else if (game.tile) unpick(); else if (game.sheet) closeSheet(); else stopBuilding() }
   }
 </script>
 
@@ -53,7 +74,7 @@
   <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d={path} /></svg>
 {/snippet}
 
-<svelte:window onkeydown={keys} onblur={stop} onpointerup={stop} />
+<svelte:window onkeydown={keys} onchange={settled} onblur={stop} onpointerup={stop} />
 
 {#if !game.rules}
   <main class="menu"><p role="status">Connecting to the server…</p></main>
@@ -119,6 +140,13 @@
           <div><h2>Concrete pad</h2><p>{pad.x1 - pad.x0} × {pad.y1 - pad.y0} tiles</p></div>
           <button class="small bad" onclick={() => { liftPad(tile.x, tile.y); unpick() }}>Remove</button>
         </div>
+        {#if leaving.length}
+          <table>
+            <thead><tr><th>Leaving this pad</th><th>A minute</th></tr></thead>
+            <tbody>{#each leaving as [id, n]}<tr><td>{item(id).name}</td><td>{n}</td></tr>{/each}</tbody>
+          </table>
+        {/if}
+        <p class="tip">Drag the white handles to make it bigger or smaller.</p>
         <button class="go wide" onclick={() => openSheet(pad)}>Open blueprint</button>
       </section>
     {:else if tile && !game.building}
@@ -142,7 +170,7 @@
       <button class="go first" onclick={() => { game.tab = 'General'; startBuilding({ kind: 'tank' }) }}>Place your free inventory tank</button>
     {/if}
     {#if game.building}
-      <Tools place={() => map?.place()} />
+      <Tools place={() => map?.place()} turn={() => map?.turn()} />
     {:else}
       <nav aria-label="Main">
         <button onclick={() => (game.window = 'storage')}>{@render glyph('M5 6v12c0 1.7 3.1 3 7 3s7-1.3 7-3V6M5 6c0 1.7 3.1 3 7 3s7-1.3 7-3-3.1-3-7-3-7 1.3-7 3zM5 12c0 1.700 3.1 3 7 3s7-1.3 7-3')}Storage</button>
@@ -195,7 +223,7 @@
         {:else}
           <p class="lead">Lay a concrete pad first. Its blueprint is where machines go.</p>
         {/if}
-        <button class="go wide" onclick={() => startBuilding('pad')}>Lay a new pad</button>
+        <button class="go wide" onclick={() => { startBuilding('pad'); game.tab = 'Building' }}>Lay a new pad</button>
         <button class="plain wide" onclick={() => { game.window = ''; example() }}>Build a working example</button>
       {/if}
     </Window>

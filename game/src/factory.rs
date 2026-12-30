@@ -14,15 +14,15 @@ pub const NOTHING: u8 = 255;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind { Belt, Splitter, Buffer, Outlet, Inlet, Drill, Smelter, Assembler, Tank, Lever, Sensor, Clock, And, Or, Xor, Not, Toggle, Lamp }
+pub enum Kind { Belt, Splitter, Buffer, Outlet, Inlet, Drill, Smelter, Assembler, Tank, Fence, Lever, Sensor, Clock, And, Or, Xor, Not, Toggle, Lamp }
 use Kind::*;
 
 impl Kind {
-    pub const ALL: [Kind; 18] = [Belt, Splitter, Buffer, Outlet, Inlet, Drill, Smelter, Assembler, Tank, Lever, Sensor, Clock, And, Or, Xor, Not, Toggle, Lamp];
+    pub const ALL: [Kind; 19] = [Belt, Splitter, Buffer, Outlet, Inlet, Drill, Smelter, Assembler, Tank, Fence, Lever, Sensor, Clock, And, Or, Xor, Not, Toggle, Lamp];
     /// Sends a signal down its wires.
     pub fn signals(self) -> bool { matches!(self, Lever | Sensor | Clock | And | Or | Xor | Not | Toggle) }
     /// Can have a wire coming in. For things that aren't logic, the wire turns them on and off.
-    pub fn listens(self) -> bool { !matches!(self, Lever | Sensor | Clock | Inlet) }
+    pub fn listens(self) -> bool { !matches!(self, Lever | Sensor | Clock | Inlet | Fence) }
     fn is_logic(self) -> bool { self.signals() || self == Lamp }
 }
 
@@ -41,6 +41,36 @@ pub struct Choice {
     /// Inventory tank: what to send out, in turn. Each is an item and how many.
     pub send: [(u8, u8); 4],
 }
+
+/// Counts what passed through lately, to show it as a rate. Never saved.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Meter { slots: [[u16; 3]; Meter::SLOTS + 1], age: usize }
+#[derive(Clone, Copy)]
+pub enum Flow { In, Out, Made }
+impl Meter {
+    /// It looks back over this many slots of three seconds.
+    pub const SLOTS: usize = 6;
+    pub const SLOT_TICKS: u64 = 60;
+    pub fn count(&mut self, flow: Flow, n: u32) { let s = &mut self.slots[0][flow as usize]; *s = s.saturating_add(n as u16); }
+    pub fn roll(&mut self) {
+        self.slots.rotate_right(1);
+        self.slots[0] = [0; 3];
+        self.age = (self.age + 1).min(Meter::SLOTS);
+    }
+    /// How many a minute.
+    pub fn rate(&self, flow: Flow, tick: u64) -> u32 {
+        let total: u64 = lately(&self.slots[..=self.age]).map(|s| s[flow as usize] as u64).sum();
+        per_minute(total, self.age, tick)
+    }
+}
+/// Full slots only, once there are any. A part-filled one would make the rate wobble.
+pub fn lately<T>(slots: &[T]) -> impl Iterator<Item = &T> { slots.iter().skip((slots.len() > 1) as usize) }
+pub fn per_minute(total: u64, age: usize, tick: u64) -> u32 {
+    let ticks = if age > 0 { age as u64 * Meter::SLOT_TICKS } else { (tick % Meter::SLOT_TICKS).max(20) };
+    ((total * 1200 + ticks / 2) / ticks) as u32
+}
+/// The most a belt can carry in a minute.
+pub const BELT_RATE: u32 = (1200 / BELT_TICKS) as u32;
 
 fn is_one(n: &i32) -> bool { *n == 1 }
 fn is_zero<T: Default + PartialEq>(v: &T) -> bool { *v == T::default() }
@@ -75,6 +105,9 @@ pub struct Thing {
     /// Memory: what its input was a tick ago.
     #[serde(default, skip_serializing_if = "is_zero")]
     was: bool,
+    /// The player's own switch. Off stops it, whatever its wires say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub off: bool,
     /// How many items it has made, moved in or dug up in total.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub total: u64,
@@ -92,7 +125,7 @@ pub struct Thing {
     pub ground: (u8, u32),
     /// Where items can go next: just the front, or left, front and right.
     #[serde(skip)]
-    outs: [Option<usize>; 3],
+    pub outs: [Option<usize>; 3],
     #[serde(skip)]
     behind: Option<usize>,
     #[serde(skip)]
@@ -108,13 +141,18 @@ pub struct Thing {
     last_from: Option<usize>,
     #[serde(skip)]
     pub sent: u8,
+    #[serde(skip)]
+    pub meter: Meter,
+    /// A belt carrying items off a pad, where an output meter stands.
+    #[serde(skip)]
+    pub gate: bool,
 }
 
 impl Thing {
     pub fn new(kind: Kind, x: i32, y: i32, r: u8, choice: Choice) -> Thing {
         Thing {
             id: 0, kind, x, y, r: r % 4, choice, wires: vec![], held: 0, stock: vec![], out: (0, 0), progress: 0, on: false,
-            was: false, total: 0, turn: 0, size: 1, ground: (0, 0), outs: [None; 3], behind: None, feeders: vec![],
+            was: false, off: false, meter: Meter::default(), gate: false, total: 0, turn: 0, size: 1, ground: (0, 0), outs: [None; 3], behind: None, feeders: vec![],
             listens_to: vec![], arrived: 0, came: 4, last_from: None, sent: 0,
         }
     }
@@ -162,7 +200,7 @@ impl Thing {
             Belt | Splitter if self.held == 0 => 0,
             Belt | Splitter => self.held | (if self.arrived == step { self.came } else { 4 }) << 5,
             Buffer => (self.out.1 * 31).div_ceil(BUFFER_HOLDS) as u8,
-            Drill | Smelter | Assembler => (self.progress > 0) as u8,
+            Drill | Smelter | Assembler => (self.progress > 0 && !self.off) as u8,
             _ => self.on as u8,
         }
     }
@@ -207,6 +245,8 @@ pub struct Factory {
     pub(crate) by_id: HashMap<u32, usize>,
     /// Things that hand items on, furthest downstream first, so a full belt moves as one.
     pub(crate) order: Vec<usize>,
+    /// Items that went through an output meter: which belt, and what.
+    pub(crate) passed: Vec<(u32, u8)>,
 }
 
 impl Factory {
@@ -266,12 +306,14 @@ impl Factory {
 
     /// A wired machine or belt runs only while one of its wires is on.
     fn runs(&self, i: usize) -> bool {
+        if self.things[i].off { return false; }
         let from = &self.things[i].listens_to;
         from.is_empty() || from.iter().any(|w| self.things[*w].on)
     }
 
     /// One tick. Returns true if belts moved.
     pub fn step(&mut self, tick: u64, rules: &Rules, store: &mut Storage) -> bool {
+        if tick % Meter::SLOT_TICKS == 0 { for t in &mut self.things { t.meter.roll(); } }
         self.think(tick);
         self.work(rules, store);
         let moves = tick % BELT_TICKS == 0;
@@ -332,6 +374,7 @@ impl Factory {
                     t.progress = 0;
                     t.out = (recipe.makes.0, t.out.1 + recipe.makes.1);
                     t.total += recipe.makes.1 as u64;
+                    t.meter.count(Flow::Made, recipe.makes.1);
                 }
             }
             // Start the next one straight away if there's room for it.
@@ -375,6 +418,8 @@ impl Factory {
         if !sent { return; }
         let t = &mut self.things[i];
         if matches!(t.kind, Belt | Splitter) { t.held = 0; } else { t.out.1 -= 1; }
+        t.meter.count(Flow::Out, 1);
+        if t.gate { self.passed.push((t.id, item)); }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -413,6 +458,7 @@ impl Factory {
             }
             _ => return false,
         }
+        self.things[o].meter.count(Flow::In, 1);
         true
     }
 

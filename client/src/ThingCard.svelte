@@ -2,15 +2,20 @@
 <script lang="ts">
   import Icon from './Icon.svelte'
   import { SIGNALS, type Thing } from './things'
-  import { building, choose, erase, game, item, recipe, turnThing, type Live } from './game.svelte'
+  import { building, choose, erase, flick, game, item, recipe, turnThing, type Live } from './game.svelte'
   let { thing, live }: { thing: Thing; live: Live | null } = $props()
 
   const b = $derived(building(thing.kind))
   const low = (id: number) => item(id).name.toLowerCase()
   const solid = $derived(game.rules!.items.filter(i => !i.fluid))
   const recipes = $derived(game.rules!.recipes.filter(r => r.machine === thing.kind))
+  const switches = $derived(['drill', 'smelter', 'assembler', 'buffer', 'tank', 'outlet'].includes(thing.kind))
+  const leaving = $derived(game.meters[thing.id])
+  const stats = $derived(live?.stats)
+  const flows = $derived(!stats ? [] : ([['Input', stats.in], ['Production', stats.made], ['Output', stats.out]] as const).flatMap(([name, f]) => f ? [{ name: thing.kind === 'belt' ? 'Carrying' : name, now: f[0], most: f[1] }] : []).slice(thing.kind === 'belt' ? 1 : 0))
   const status = $derived.by(() => {
     if (!live) return ' '
+    if (thing.off) return 'Turned off'
     const k = thing.kind, [out, n] = live.out
     if (k === 'belt' || k === 'splitter') return live.held ? `Carrying ${low(live.held)}` : 'Empty'
     if (k === 'buffer') return n ? `${n} of 200 ${low(out)}` : 'Empty'
@@ -49,8 +54,30 @@
     <Icon kind={thing.kind} tiles={b.size} size={44} />
     <div><h2>{b.name}</h2><p>{status}</p></div>
     {#if turns}<button class="small" onclick={() => turnThing(thing.id)}>Turn</button>{/if}
-    <button class="small bad" onclick={() => erase([[thing.x, thing.y]])}>Remove</button>
+ <button class="small bad" onclick={() => erase([[thing.x, thing.y]])}>Remove</button>
   </div>
+  {#if switches}<button class="flick" role="switch" aria-checked={!thing.off} onclick={() => flick(thing)}><i></i>{thing.off ? 'Off' : 'On'}{#if stats?.power}<span>Needs {stats.power} kW to run</span>{/if}</button>{/if}
+  {#if flows.length}
+    <table>
+      <thead><tr><th>Items a minute</th><th>Now</th><th>Most</th></tr></thead>
+      <tbody>{#each flows as f}<tr><td>{f.name}</td><td>{f.now}</td><td>{f.most}</td></tr>{/each}</tbody>
+    </table>
+  {/if}
+  {#if stats && (stats.loaded.length || (stats.cap > 1 && live))}
+    <table>
+      <thead><tr><th>Loaded inside</th><th>Now</th><th>Most</th></tr></thead>
+      <tbody>
+        {#each stats.loaded as [id, n, most]}<tr><td>Input: {low(id)}</td><td>{n}</td><td>{most}</td></tr>{/each}
+        {#if stats.cap > 1 && live}<tr><td>Output{live.out[1] ? `: ${low(live.out[0])}` : ''}</td><td>{live.out[1]}</td><td>{stats.cap}</td></tr>{/if}
+      </tbody>
+    </table>
+  {/if}
+  {#if leaving}
+    <table>
+      <thead><tr><th>Leaving the pad here</th><th>A minute</th></tr></thead>
+      <tbody>{#each leaving as [id, n]}<tr><td>{item(id).name}</td><td>{n}</td></tr>{:else}<tr><td>Nothing yet</td><td>0</td></tr>{/each}</tbody>
+    </table>
+  {/if}
   {#if thing.kind === 'lever'}
     <button class="go wide" onclick={() => choose(thing, { n: thing.choice.n ? 0 : 1 })}>{thing.choice.n ? 'Turn off' : 'Turn on'}</button>
   {:else if recipes.length}
@@ -102,5 +129,5 @@
         {#each [...new Set([2, 5, 10, 20, 40, 100, 200, thing.choice.n])].sort((a, b) => a - b) as n}<option value={n}>{n / 20} seconds</option>{/each}
       </select></label>
   {/if}
-  {#if SIGNALS.includes(thing.kind) && !thing.wires.length}<p class="tip">Not wired to anything yet. Use Wire in the build tools.</p>{/if}
+  {#if SIGNALS.includes(thing.kind) && !thing.wires.length}<p class="tip">Not wired to anything yet. Use Wire, under Logic.</p>{/if}
 </section>

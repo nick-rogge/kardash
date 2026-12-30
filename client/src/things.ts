@@ -4,7 +4,7 @@ import { ITEM, itemHere, itemPicture, usePen } from './items'
 import { C, INK, PAPER, begin, bolts, box, disc, hazard, isLine, light, outline, placed, poly, ring, solid, stroke, tint, vents, well, type G, type Shape } from './kit'
 
 export interface Choice { item: number; recipe: number; sides: number[]; n: number; send: [number, number][] }
-export interface Thing { id: number; kind: string; x: number; y: number; r: number; size: number; choice: Choice; wires: number[] }
+export interface Thing { id: number; kind: string; x: number; y: number; r: number; size: number; choice: Choice; wires: number[]; off?: boolean }
 /** The last state byte from the server and when it came. */
 export interface State { byte: number; at: number }
 /** Where items pass in or out: the side, which tile along it, and if they leave there. */
@@ -16,7 +16,7 @@ export const SENDS = ['belt', 'buffer', 'outlet', 'drill', 'smelter', 'assembler
 export const isFlat = (k: string) => k === 'belt' || k === 'splitter'
 export const MOVE_MS = 250
 export const DX = [1, 0, -1, 0], DY = [0, 1, 0, -1]
-const PAINT: Record<string, string> = { belt: '#59636a', splitter: C.red, buffer: C.cream, outlet: C.orange, inlet: C.teal, drill: C.yellow, smelter: C.red, assembler: C.blue, tank: C.teal }
+const PAINT: Record<string, string> = { belt: '#59636a', splitter: C.red, buffer: C.cream, outlet: C.orange, inlet: C.teal, drill: C.yellow, smelter: C.red, assembler: C.blue, tank: C.teal, fence: '#8a5a33' }
 /** Where a machine's openings are: one way in opposite one way out, always in the middle of a side. */
 export function portsOf(kind: string, r: number, size: number): Port[] {
   const at = (size - 1) >> 1, ports: Port[] = []
@@ -77,6 +77,21 @@ function arm(px: number, py: number, x: number, y: number) {
 }
 interface Machine { low(): void; mid(t: number, on: boolean, makes: number): void; top(on: boolean, makes: number): void }
 const screenPanel = (x: number, y: number, on: boolean) => { solid(box(x, y, 50, 38, 6), C.dark, 8); light(x + 13, y + 13, C.on, on); light(x + 13, y + 27, C.off, !on); stroke('#8fd8ff', 4, x + 27, y + 13, x + 40, y + 13); stroke('#8fd8ff', 4, x + 27, y + 24, x + 36, y + 24) }
+/** Posts and rails, reaching towards whichever sides have more fence. */
+function fence(sides: number[]) {
+  for (const s of sides) placed(50, 50, s * Math.PI / 2, () => { solid(box(8, -13, 44, 8, 2), '#a9743f', 5); solid(box(8, 5, 44, 8, 2), '#a9743f', 5) })
+  solid(box(35, 35, 30, 30, 5), '#7a4c28', 10); solid(box(42, 42, 16, 16, 3), '#a9743f', 2)
+}
+/** The meter that stands over a belt as it leaves a pad. */
+export function drawMeter(to: G, r: number, rate: number | null, x: number, y: number, z: number, sheet: boolean) {
+  const o = ROOM / 100 * z
+  to.drawImage(keep(`meter${r % 2}`, 1, ROOM, fit(z), sheet, () => {
+    placed(50, 50, r % 2 * Math.PI / 2, () => { for (const v of [-58, 42]) solid(box(-30, v, 60, 16, 4), C.dark, 8) })
+    solid(box(4, 14, 92, 72, 10), C.yellow, 14); well(box(12, 24, 76, 52, 6), '#10201a')
+  }), x - o, y - o, z + 2 * o, z + 2 * o)
+  to.fillStyle = sheet ? INK : C.on; to.textAlign = 'center'; to.textBaseline = 'middle'
+  to.font = `600 ${z * 0.42}px "Barlow Condensed", "Arial Narrow", sans-serif`; to.fillText(rate === null ? '–' : `${rate}`, x + z / 2, y + z * 0.52)
+}
 const MACHINES: Record<string, Machine> = {
   drill: {
     low() {
@@ -260,6 +275,7 @@ export function drawThing(to: G, t: { kind: string; r: number; size: number }, b
   if (!m) {
     const turned = t.kind === 'sensor' || t.kind === 'splitter' ? t.r : 0, holes = ports.map(p => `${p.side}${p.out}`).join()
     put(keep(`${t.kind}${turned}${on && t.kind !== 'outlet'}${makes}${holes}`, 1, ROOM, k, sheet, () => {
+      if (t.kind === 'fence') return fence(ports.map(p => p.side))
       small(t.kind, t.r, on, makes)
       if (t.kind === 'outlet' || t.kind === 'inlet') for (const p of ports) if (p.out) hood(1, p, PAINT[t.kind])
     }))
@@ -294,6 +310,6 @@ export function thingPicture(kind: string, size: number) {
   const h = c.getContext('2d')!, z = 176 / (size + 0.16)
   if (kind === 'belt') { drawFlat(h, { kind, r: 0 }, 2, 0, 16, 16, 176, 176, 160, false); return c }
   if (kind === 'splitter') { drawFlat(h, { kind, r: 0 }, 2, 0, 12, 12, 164, 164, 152, false); return c }
-  drawThing(h, { kind, r: 0, size }, kind === 'lamp' ? 1 : 0, portsOf(kind, 0, size), 6, 6, z, false, 0, null)
+  drawThing(h, { kind, r: 0, size }, kind === 'lamp' ? 1 : 0, kind === 'fence' ? [0, 2].map(side => ({ side, at: 0, out: false })) : portsOf(kind, 0, size), 6, 6, z, false, 0, null)
   return c
 }

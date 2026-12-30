@@ -74,6 +74,11 @@ Colours are at the top of `client/src/kit.ts`; ground colours are in `draw.ts`.
 - Logistics and logic can go on a pad or straight on the ground.
 - Drills go straight on a deposit (one tile is enough, more is faster) or anywhere on
   sand. Never on a pad, soil or bare rock.
+- A pad can be resized by its edges, but not out from under a machine. Where a belt leaves
+  a pad, a meter shows what goes by. Rates everywhere look back over the last 18 seconds.
+- A highlighted group is pasted or moved whole, or not at all. A paste costs what building
+  it would.
+- **Wires** are for logic only. Machines and generators will use power lines.
 - Pads can't cover water or ore. Trees are cleared automatically.
 - Building takes its cost from storage; removing gives it all back.
 - **The inventory tank** comes first, is free, and there's one per world. It stands for
@@ -86,10 +91,12 @@ Colours are at the top of `client/src/kit.ts`; ground colours are in `draw.ts`.
 
 | | Mouse and keys | Touch |
 |---|---|---|
-| Place | Right click | Tap a spot, then Place |
-| Turn | Left click, or R (Shift+R back) | Tap the outline |
+| Place | Left click | Tap a spot, then Place |
+| Turn | Right click, or R (Shift+R back) | Tap the outline |
+| Back to Pick | Escape | Pick |
+| Groups | H, then drag a box. Ctrl+C, Ctrl+V, Delete | Highlight |
 | Belts | Drag. Pull an end on, or back to erase | The same |
-| Jump to | 1 to 6 categories, C belt, V wire, X erase, Q copy, B build, I storage, M map, WASD move | |
+| Jump to | 1 to 7 categories, C belt, V wire, X erase, Q copy, B build, I storage, M map, WASD move | |
 
 ## Common changes
 

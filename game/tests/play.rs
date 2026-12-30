@@ -216,6 +216,100 @@ fn the_tank_takes_items_on_three_sides() {
     assert_eq!((held(10, 7), held(4, 6)), (1, 1), "the way out and off-center are closed");
 }
 
+fn told(w: &mut World, kind: &str) -> Vec<serde_json::Value> {
+    w.mail.drain(..).filter_map(|m| match m.1 { game::world::Out::Text(t) => serde_json::from_str::<serde_json::Value>(&t).ok(), _ => None }).filter(|v| v["type"] == kind).collect()
+}
+
+#[test]
+fn stats_show_what_a_machine_manages() {
+    let mut l = Lab::new();
+    l.supply(0, 6, item::IRON);
+    l.belts(1, 4, 6);
+    let smelter = l.put(Kind::Smelter, 5, 5, 0, Some(Choice { recipe: 1, ..Default::default() }));
+    l.belts(8, 9, 6);
+    l.put(Kind::Inlet, 10, 6, 0, None);
+    l.run(20 * 40);
+    let look = |l: &Lab, x, y| l.w.describe(&l.r, l.x + x, l.y + y)["thing"]["stats"].clone();
+    let s = look(&l, 6, 6);
+    assert_eq!((&s["in"], &s["made"], &s["out"]), (&serde_json::json!([60, 60]), &serde_json::json!([60, 60]), &serde_json::json!([60, 60])));
+    assert_eq!((&s["loaded"], &s["power"]), (&serde_json::json!([[3, 4, 4]]), &serde_json::json!(40)));
+    assert_eq!(look(&l, 3, 6)["out"], serde_json::json!([60, 240]));
+    l.w.handle(&l.r, 1, Ask::Switch { id: smelter, on: false });
+    l.run(20 * 30);
+    assert_eq!(look(&l, 6, 6)["made"], serde_json::json!([0, 60]));
+    l.w.handle(&l.r, 1, Ask::Switch { id: smelter, on: true });
+    l.run(20 * 30);
+    assert_eq!(look(&l, 6, 6)["made"], serde_json::json!([60, 60]));
+}
+
+#[test]
+fn a_meter_counts_what_leaves_a_pad() {
+    let mut l = Lab::new();
+    let Lab { x, y, .. } = l;
+    // Off whichever end of the pad has dry ground beside it.
+    let (at, step, r) = [(29, 1, 0u8), (0, -1, 2)].into_iter().find(|(at, step, _)| (1..=3).all(|n| { let t = l.w.tile(x + at + step * n, y + 4); !t.ground.is_water() && t.land == 0 })).expect("open ground");
+    l.put(Kind::Outlet, at - step * 2, 4, r, Some(Choice { item: item::COAL, ..Default::default() }));
+    for n in -1..=1 { l.put(Kind::Belt, at + step * n, 4, r, None); }
+    l.put(Kind::Inlet, at + step * 2, 4, 0, None);
+    l.run(20 * 30);
+    let last = told(&mut l.w, "meters").pop().unwrap();
+    assert_eq!(last["list"], serde_json::json!([[l.id(at, 4), [[item::COAL, 240]]]]));
+}
+
+#[test]
+fn groups_copy_move_and_go() {
+    let mut l = Lab::new();
+    let r = rules();
+    let switch = l.put(Kind::Lever, 0, 0, 0, None);
+    let smelter = l.put(Kind::Smelter, 2, 0, 0, None);
+    l.wire(switch, smelter);
+    let (x, y) = (l.x, l.y);
+    let at = |kind, dx, dy| Place { kind, x: x + dx, y: y + dy, r: 0, choice: None };
+    l.w.handle(&r, 1, Ask::Paste { pads: vec![], things: vec![at(Kind::Lever, 0, 5), at(Kind::Smelter, 2, 5)], wires: vec![(0, 1)] });
+    assert_eq!(l.w.factory.get(l.id(0, 5)).unwrap().wires, [l.id(2, 5)]);
+    // One bad spot and nothing at all is built.
+    let count = l.w.factory.things.len();
+    l.w.handle(&r, 1, Ask::Paste { pads: vec![], things: vec![at(Kind::Lever, 0, 9), at(Kind::Smelter, 2, 5)], wires: vec![] });
+    assert_eq!(l.w.factory.things.len(), count);
+    // A move onto its own old tiles, keeping the wire and the ids.
+    let to = |id, dx, dy| game::world::Shift { id, x: x + dx, y: y + dy, r: 1 };
+    l.w.handle(&r, 1, Ask::Move { pads: vec![], things: vec![to(switch, 1, 0), to(smelter, 3, 1)] });
+    assert_eq!((l.id(1, 0), l.id(5, 3)), (switch, smelter));
+    assert_eq!(l.w.factory.get(switch).unwrap().wires, [smelter]);
+    // Pads can't go, or shrink, from under a machine.
+    let pads = l.w.pads.clone();
+    l.w.handle(&r, 1, Ask::Demolish { ids: vec![switch], pads: vec![(x, y)] });
+    l.w.handle(&r, 1, Ask::Resize { x, y, to: Pad { x, y, w: 4, h: 4 } });
+    assert_eq!((l.w.pads.clone(), l.id(1, 0)), (pads, switch));
+    l.w.handle(&r, 1, Ask::Resize { x, y, to: Pad { x, y, w: 30, h: 12 } });
+    assert_eq!(l.w.pads, [Pad { x, y, w: 30, h: 12 }]);
+    let all = l.w.factory.things.iter().map(|t| t.id).collect();
+    l.w.handle(&r, 1, Ask::Demolish { ids: all, pads: vec![(x, y)] });
+    assert!(l.w.pads.is_empty() && l.w.factory.things.is_empty());
+}
+
+#[test]
+fn pasting_costs_and_moving_is_free() {
+    let mut r = rules();
+    r.era = 3;
+    let mut save = Save::default();
+    save.storage.tanks.insert(13, 3); // enough copper for three belts
+    let mut w = World::new(&r, "test", Mode::Story, save);
+    w.enter(1, "TEST22");
+    place_tank(&mut w, &r);
+    let (x, y) = w.spawn;
+    let belt = |n| Place { kind: Kind::Belt, x: x + n, y, r: 0, choice: None };
+    w.handle(&r, 1, Ask::Paste { pads: vec![], things: (0..4).map(belt).collect(), wires: vec![] });
+    assert_eq!((w.storage.has(13), w.factory.things.len()), (3, 1), "too dear, so nothing is built");
+    w.handle(&r, 1, Ask::Paste { pads: vec![], things: (0..3).map(belt).collect(), wires: vec![] });
+    assert_eq!((w.storage.has(13), w.factory.things.len()), (0, 4));
+    // Everything at once, the inventory tank too.
+    let things = w.factory.things.iter().map(|t| game::world::Shift { id: t.id, x: t.x, y: t.y + 1, r: t.r }).collect();
+    w.handle(&r, 1, Ask::Move { pads: vec![], things });
+    assert!(told(&mut w, "refused").iter().all(|m| !m["text"].as_str().unwrap().contains("tank first")));
+    assert_eq!((w.storage.has(13), w.factory.things.len()), (0, 4));
+}
+
 #[test]
 fn drills_like_ore_and_sand_but_not_rock() {
     let r = rules();

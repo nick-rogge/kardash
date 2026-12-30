@@ -1,5 +1,5 @@
 //! One world: the land, what's been dug, storage, pads and the factory.
-use crate::factory::{Choice, Factory, Kind, Storage, Thing, NOTHING, OVERFLOW};
+use crate::factory::{lately, per_minute, Choice, Factory, Flow, Kind, Meter, Storage, Thing, BELT_RATE, BUFFER_HOLDS, NOTHING, OVERFLOW};
 use crate::rules::{Cost, Rules};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -11,6 +11,8 @@ const GATHER_EVERY: u64 = 4;
 const MAX_THINGS: usize = 20_000;
 const MAX_AT_ONCE: usize = 400;
 const MAX_PAD: i32 = 64;
+/// The most things one copy, move or delete can cover.
+const MAX_GROUP: usize = 2000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,7 +37,24 @@ pub enum Ask {
     /// Joins two things with a wire, or takes the wire away if it's there.
     Wire { from: u32, to: u32 },
     Example,
+    /// The switch on a machine.
+    Switch { id: u32, on: bool },
+    /// Takes away a highlighted group. A pad is named by any tile on it.
+    Demolish { ids: Vec<u32>, pads: Vec<(i32, i32)> },
+    /// Builds a copied group: all of it, or none. Wires join two of `things` by place in the list.
+    Paste { pads: Vec<Pad>, things: Vec<Place>, wires: Vec<(usize, usize)> },
+    /// Moves a group, keeping settings, wires and contents. Pads are an old corner and the new pad.
+    Move { pads: Vec<((i32, i32), Pad)>, things: Vec<Shift> },
+    /// Changes the size of the pad at this tile.
+    Resize { x: i32, y: i32, to: Pad },
 }
+
+#[derive(Deserialize, Clone, Copy)]
+pub struct Shift { pub id: u32, pub x: i32, pub y: i32, pub r: u8 }
+
+/// What went through one output meter lately, by item: newest slot first.
+struct Gate { slots: Vec<BTreeMap<u8, u64>> }
+impl Default for Gate { fn default() -> Gate { Gate { slots: vec![BTreeMap::new()] } } }
 
 #[derive(Deserialize, Clone, Copy)]
 pub struct Place {
@@ -86,6 +105,10 @@ pub struct World {
     /// Messages to pass on: to one player, or to everyone.
     pub mail: Vec<(Option<i64>, Out)>,
     pub unsaved: bool,
+    gates: BTreeMap<u32, Gate>,
+    gates_told: String,
+    /// Partway through moving things, when the inventory tank may be off the map.
+    moving: bool,
 }
 
 impl World {
@@ -100,10 +123,11 @@ impl World {
             factory: Factory { things: save.things, ..Default::default() },
             players: BTreeMap::new(),
             tick: save.tick, next_id: save.next_id.max(1), mail: vec![], unsaved: false,
+            gates: BTreeMap::new(), gates_told: String::new(), moving: false,
         };
         w.storage.tanks.retain(|id, _| rules.item(*id).is_some()); // items that no longer exist
-        w.factory.connect(rules);
-        w.survey();
+        w.rewire(rules);
+        w.unsaved = false;
         w
     }
 
@@ -130,6 +154,7 @@ impl World {
 
     pub fn enter(&mut self, player: i64, code: &str) {
         self.players.insert(player, Player::default());
+        self.gates_told.clear();
         let lands: Vec<_> = worldgen::isles(self.seed)[1..].iter().map(|i| [i.x as i32, i.y as i32]).collect();
         self.tell(player, json!({
             "type": "world", "code": code, "seed": self.seed_text, "mode": self.mode, "x": self.spawn.0, "y": self.spawn.1, "lands": lands,
@@ -154,6 +179,15 @@ impl World {
             Ask::Choose { id, choice } => self.choose(rules, id, choice),
             Ask::Wire { from, to } => self.wire(rules, from, to),
             Ask::Example => self.example(rules),
+            Ask::Switch { id, on } => self.change(rules, id, |t| {
+                if !has_switch(t.kind) { return Err("That has no switch.".into()); }
+                t.off = !on;
+                Ok(())
+            }),
+            Ask::Demolish { ids, pads } => self.all_or_nothing(rules, |w| w.demolish(rules, &ids, &pads)),
+            Ask::Paste { pads, things, wires } => self.all_or_nothing(rules, |w| w.paste(rules, &pads, &things, &wires)),
+            Ask::Move { pads, things } => self.all_or_nothing(rules, |w| w.shift(rules, &pads, &things)),
+            Ask::Resize { x, y, to } => self.all_or_nothing(rules, |w| w.resize(rules, x, y, to)),
         };
         if let Err(why) = done { self.tell(player, json!({ "type": "refused", "text": why })); }
     }
@@ -170,13 +204,41 @@ impl World {
         let id = t.item();
         let thing = self.factory.at.get(&(x, y)).map(|i| {
             let t = &self.factory.things[*i];
-            json!({ "id": t.id, "stock": t.stock.iter().filter(|s| s.1 > 0).collect::<Vec<_>>(), "out": t.out, "held": t.held, "on": t.on, "working": t.progress > 0, "total": t.total, "ground": t.ground })
+            json!({ "id": t.id, "stock": t.stock.iter().filter(|s| s.1 > 0).collect::<Vec<_>>(), "out": t.out, "held": t.held, "on": t.on, "working": t.progress > 0, "total": t.total, "ground": t.ground, "stats": self.stats(rules, t) })
         });
         json!({
             "type": "tile", "x": x, "y": y, "ground": t.ground as u8, "item": id,
             "left": (t.deposit != 0 && self.mode == Mode::Story).then_some(t.amount),
             "can": id != 0 && t.land == 0 && self.mode == Mode::Story && self.unlocked(rules, rules.item(id).map_or(0, |i| i.era)),
             "abroad": t.land != 0, "pad": self.on_pad(x, y), "thing": thing,
+        })
+    }
+
+    /// What a picked machine or belt is managing, and the most it could.
+    fn stats(&self, rules: &Rules, t: &Thing) -> Value {
+        let now = |f| t.meter.rate(f, self.tick);
+        let (mut max_in, mut max_out, mut made, mut loaded, mut cap) = (None, None, None, vec![], 0);
+        match t.kind {
+            Kind::Belt | Kind::Splitter => (max_in, max_out) = (Some(BELT_RATE), Some(BELT_RATE)),
+            Kind::Buffer => (max_in, max_out, cap) = (Some(BELT_RATE), Some(BELT_RATE), BUFFER_HOLDS),
+            Kind::Tank => (max_in, max_out, cap) = (Some(BELT_RATE * 3), Some(BELT_RATE), 1),
+            Kind::Inlet => max_in = Some(BELT_RATE),
+            Kind::Outlet => (max_out, cap) = (Some(BELT_RATE), 1),
+            Kind::Drill => {
+                let most = t.ground.1 * 60 / (t.size * t.size) as u32;
+                (max_out, made, cap) = (Some(most), Some(most), 5);
+            }
+            Kind::Smelter | Kind::Assembler => if let Some(r) = rules.recipe(t.choice.recipe) {
+                let a_minute = |n: u32| (n * 1200 / r.ticks).min(BELT_RATE);
+                (max_in, max_out, made) = (Some(a_minute(r.needs.values().sum())), Some(a_minute(r.makes.1)), Some(r.makes.1 * 1200 / r.ticks));
+                cap = r.makes.1 * 3 + 2;
+                loaded = r.needs.iter().map(|(id, n)| (*id, t.stock.iter().find(|s| s.0 == *id).map_or(0, |s| s.1), n * 2 + 2)).collect();
+            },
+            _ => {}
+        }
+        json!({
+            "in": max_in.map(|m| (now(Flow::In).min(m), m)), "out": max_out.map(|m| (now(Flow::Out), m)), "made": made.map(|m| (now(Flow::Made), m)),
+            "loaded": loaded, "cap": cap, "power": rules.building(t.kind).power,
         })
     }
 
@@ -222,7 +284,7 @@ impl World {
         if self.factory.things.len() >= MAX_THINGS { return Err("This world is full of machines.".into()); }
         let has_tank = self.has_tank();
         if p.kind == Kind::Tank && has_tank { return Err("You already have an inventory tank.".into()); }
-        if p.kind != Kind::Tank && !has_tank && self.mode == Mode::Story { return Err(FIRST_TANK.into()); }
+        if p.kind != Kind::Tank && !has_tank && !self.moving && self.mode == Mode::Story { return Err(FIRST_TANK.into()); }
         let mut t = Thing::new(p.kind, p.x, p.y, p.r, p.choice.unwrap_or_else(|| default_choice(rules, p.kind)));
         check_choice(rules, p.kind, &t.choice)?;
         t.size = b.size;
@@ -275,11 +337,11 @@ impl World {
             if self.on_pad(*x, *y) { return Err("That overlaps another pad. Lay it right alongside to extend one.".into()); }
             if self.factory.at.get(&(*x, *y)).is_some_and(|i| self.factory.things[*i].kind == Kind::Drill) { return Err("There's a drill in the way.".into()); }
         }
-        if self.mode == Mode::Story && !self.has_tank() { return Err(FIRST_TANK.into()); }
+        if self.mode == Mode::Story && !self.moving && !self.has_tank() { return Err(FIRST_TANK.into()); }
         self.storage.pay(&rules.pad_cost, tiles.len() as u64).map_err(|_| "Not enough concrete in storage.")?;
         self.clear_trees(&tiles);
         self.pads.push(pad);
-        self.unsaved = true;
+        self.rewire(rules);
         self.tell_all(json!({ "type": "pads", "pads": self.pads }));
         Ok(())
     }
@@ -291,7 +353,7 @@ impl World {
         }
         let pad = self.pads.remove(n);
         self.storage.refund(&rules.pad_cost, (pad.w * pad.h) as u64);
-        self.unsaved = true;
+        self.rewire(rules);
         self.tell_all(json!({ "type": "pads", "pads": self.pads }));
         Ok(())
     }
@@ -350,7 +412,148 @@ impl World {
     fn rewire(&mut self, rules: &Rules) {
         self.factory.connect(rules);
         self.survey();
+        self.find_gates();
         self.unsaved = true;
+    }
+
+    /// Wherever a belt carries items off a pad there's an output meter.
+    fn find_gates(&mut self) {
+        let mut found = BTreeMap::new();
+        for i in 0..self.factory.things.len() {
+            let t = &self.factory.things[i];
+            let (x, y) = t.next_to(t.r);
+            let gate = t.kind == Kind::Belt && t.outs[0].is_some() && !self.on_pad(x, y) && self.on_pad(t.x, t.y);
+            let id = t.id;
+            self.factory.things[i].gate = gate;
+            if gate { found.insert(id, self.gates.remove(&id).unwrap_or_default()); }
+        }
+        self.gates = found;
+    }
+
+    /// Counts what went through the output meters, and tells everyone once a second.
+    fn read_gates(&mut self) {
+        if self.tick % Meter::SLOT_TICKS == 0 {
+            for g in self.gates.values_mut() { g.slots.insert(0, BTreeMap::new()); g.slots.truncate(Meter::SLOTS + 1); }
+        }
+        for (id, item) in std::mem::take(&mut self.factory.passed) {
+            let Some(g) = self.gates.get_mut(&id) else { continue };
+            *g.slots[0].entry(item).or_default() += 1;
+        }
+        if self.tick % 20 == 0 {
+            let list: Vec<_> = self.gates.iter().map(|(id, g)| {
+                let mut sum = BTreeMap::new();
+                for slot in lately(&g.slots) { for (item, n) in slot { *sum.entry(*item).or_insert(0) += n; } }
+                (*id, sum.into_iter().map(|(item, n)| (item, per_minute(n, g.slots.len() - 1, self.tick))).collect::<Vec<_>>())
+            }).collect();
+            let text = json!({ "type": "meters", "list": list }).to_string();
+            if text != self.gates_told { self.mail.push((None, Out::Text(text.clone()))); self.gates_told = text; }
+        }
+    }
+
+    // ---- whole groups at once
+
+    /// Runs a change that either works completely or leaves the world as it was.
+    fn all_or_nothing(&mut self, rules: &Rules, how: impl FnOnce(&mut World) -> Result<(), String>) -> Result<(), String> {
+        let before = (self.factory.things.clone(), self.pads.clone(), self.storage.clone(), self.dug.clone(), self.next_id, self.mail.len());
+        let done = how(self);
+        self.moving = false;
+        if done.is_err() {
+            (self.factory.things, self.pads, self.storage, self.dug, self.next_id) = (before.0, before.1, before.2, before.3, before.4);
+            self.mail.truncate(before.5);
+            self.rewire(rules);
+        }
+        done
+    }
+
+    /// Lifts things and pads out of the world, giving back what they cost.
+    fn take_out(&mut self, rules: &Rules, ids: &[u32], pads: &[(i32, i32)]) -> Result<Vec<Thing>, String> {
+        if ids.len() > MAX_GROUP || pads.len() > MAX_GROUP { return Err(format!("That's too much at once. The most is {MAX_GROUP} things.")); }
+        let ids: std::collections::HashSet<u32> = ids.iter().copied().collect();
+        let (out, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.factory.things).into_iter().partition(|t| ids.contains(&t.id));
+        self.factory.things = left;
+        for t in &out { self.storage.refund(&rules.building(t.kind).cost, 1); }
+        for (x, y) in pads {
+            let Some(n) = self.pads.iter().position(|p| p.has(*x, *y)) else { continue };
+            let pad = self.pads.remove(n);
+            self.storage.refund(&rules.pad_cost, (pad.w * pad.h) as u64);
+        }
+        self.rewire(rules);
+        Ok(out)
+    }
+
+    /// No machine may be left hanging where a pad used to be.
+    fn supported(&self, rules: &Rules) -> Result<(), String> {
+        let fine = self.factory.things.iter().all(|t| !rules.building(t.kind).pad || t.tiles().all(|(x, y)| self.on_pad(x, y)));
+        if fine { Ok(()) } else { Err("A machine is still standing on that concrete.".into()) }
+    }
+
+    /// Adds one thing where there's nothing at all yet, and says where it is in the list.
+    fn add(&mut self, rules: &Rules, p: &Place) -> Result<usize, String> {
+        let size = rules.building(p.kind).size;
+        if (0..size * size).any(|n| self.factory.at.contains_key(&(p.x + n % size, p.y + n / size))) { return Err("Something is already there.".into()); }
+        self.place(rules, p)?;
+        Ok(self.factory.things.len() - 1)
+    }
+
+    fn tell_pads(&mut self) { let pads = json!({ "type": "pads", "pads": self.pads }); self.tell_all(pads); }
+
+    fn demolish(&mut self, rules: &Rules, ids: &[u32], pads: &[(i32, i32)]) -> Result<(), String> {
+        let gone: Vec<u32> = self.take_out(rules, ids, pads)?.iter().map(|t| t.id).collect();
+        self.supported(rules)?;
+        let mut cut = vec![];
+        for t in &mut self.factory.things {
+            let before = t.wires.len();
+            t.wires.retain(|w| !gone.contains(w));
+            if t.wires.len() != before { cut.push(t.id); }
+        }
+        self.rewire(rules);
+        self.show_things(&cut, &gone);
+        self.tell_pads();
+        Ok(())
+    }
+
+    fn paste(&mut self, rules: &Rules, pads: &[Pad], things: &[Place], wires: &[(usize, usize)]) -> Result<(), String> {
+        if things.len() > MAX_GROUP || pads.len() > MAX_GROUP || wires.len() > MAX_GROUP * 4 { return Err(format!("That's too much at once. The most is {MAX_GROUP} things.")); }
+        for p in pads { self.lay_pad(rules, *p)?; }
+        let mut new = vec![];
+        for p in things { new.push(self.add(rules, p)?); }
+        for (a, b) in wires {
+            let (Some(a), Some(b)) = (new.get(*a), new.get(*b)) else { continue };
+            let to = &self.factory.things[*b];
+            let (id, fine) = (to.id, a != b && to.kind.listens());
+            let from = &mut self.factory.things[*a];
+            if fine && from.kind.signals() && from.wires.len() < 32 && !from.wires.contains(&id) { from.wires.push(id); }
+        }
+        let ids: Vec<u32> = new.iter().map(|i| self.factory.things[*i].id).collect();
+        self.rewire(rules);
+        self.show_things(&ids, &[]);
+        Ok(())
+    }
+
+    fn shift(&mut self, rules: &Rules, pads: &[((i32, i32), Pad)], things: &[Shift]) -> Result<(), String> {
+        let ids: Vec<u32> = things.iter().map(|s| s.id).collect();
+        let mut old = self.take_out(rules, &ids, &pads.iter().map(|p| p.0).collect::<Vec<_>>())?;
+        self.moving = true;
+        for (_, to) in pads { self.lay_pad(rules, *to)?; }
+        for s in things {
+            let Some(n) = old.iter().position(|t| t.id == s.id) else { continue };
+            let mut t = old.swap_remove(n);
+            let i = self.add(rules, &Place { kind: t.kind, x: s.x, y: s.y, r: s.r, choice: Some(t.choice) })?;
+            (t.x, t.y, t.r) = (s.x, s.y, s.r % 4);
+            self.factory.things[i] = t;
+        }
+        self.supported(rules)?;
+        self.rewire(rules);
+        self.show_things(&ids, &[]);
+        self.tell_pads();
+        Ok(())
+    }
+
+    fn resize(&mut self, rules: &Rules, x: i32, y: i32, to: Pad) -> Result<(), String> {
+        if !self.on_pad(x, y) { return Ok(()); }
+        self.take_out(rules, &[], &[(x, y)])?;
+        self.lay_pad(rules, to)?;
+        self.supported(rules)
     }
 
     /// Notes what each drill is standing on: whichever deposit there's most of, or sand if there's none.
@@ -373,6 +576,7 @@ impl World {
         self.gather(rules);
         self.drill();
         let moved = self.factory.step(self.tick, rules, &mut self.storage);
+        self.read_gates();
         if !self.factory.things.is_empty() { self.unsaved = true; }
 
         // Send each player only what changed on their screen. A moving belt counts
@@ -438,6 +642,7 @@ impl World {
             t.progress = 1;
             t.out = (t.ground.0, t.out.1 + 1);
             t.total += 1;
+            t.meter.count(Flow::Made, 1);
             let (want, tiles) = (t.ground.0, t.tiles().collect::<Vec<_>>());
             if self.mode == Mode::Creative { continue; } // the ground never runs out
             if let Some((x, y, left)) = tiles.into_iter().map(|(x, y)| (x, y, self.tile(x, y))).find(|(_, _, t)| t.deposit == want).map(|(x, y, t)| (x, y, t.amount)) {
@@ -548,7 +753,10 @@ fn states(list: impl Iterator<Item = (u32, u8)>) -> Vec<u8> {
 }
 
 /// The unchanging part of a thing, which is all a browser needs to place it.
-fn plan(t: &Thing) -> Value { json!({ "id": t.id, "kind": t.kind, "x": t.x, "y": t.y, "r": t.r, "size": t.size, "choice": t.choice, "wires": t.wires }) }
+fn plan(t: &Thing) -> Value { json!({ "id": t.id, "kind": t.kind, "x": t.x, "y": t.y, "r": t.r, "size": t.size, "choice": t.choice, "wires": t.wires, "off": t.off }) }
+
+/// Things a player can turn off by hand.
+fn has_switch(k: Kind) -> bool { matches!(k, Kind::Drill | Kind::Smelter | Kind::Assembler | Kind::Buffer | Kind::Tank | Kind::Outlet) }
 
 fn default_choice(rules: &Rules, kind: Kind) -> Choice {
     Choice {
