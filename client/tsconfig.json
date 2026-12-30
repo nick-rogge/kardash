@@ -1,7 +1,9 @@
 {
-  "files": [],
-  "references": [
-    { "path": "./tsconfig.app.json" },
-    { "path": "./tsconfig.node.json" }
-  ]
+  "extends": "@tsconfig/svelte/tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2023", "module": "ESNext", "moduleResolution": "bundler", "strict": true,
+    "types": ["svelte", "vite/client"], "resolveJsonModule": true, "noEmit": true, "skipLibCheck": true,
+    "paths": { "$link": ["./src/link-server.ts"] }
+  },
+  "include": ["src/**/*.ts", "src/**/*.svelte"]
 }

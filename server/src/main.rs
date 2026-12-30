@@ -1,501 +1,347 @@
-// Reel Chill game server.
-//
-// Each browser opens one WebSocket. The first message says who they are (a
-// guest token for now) and which boat they want; after that the server
-// decides everything that matters and tells the crew what happened.
-mod boat;
-mod config;
-mod data;
-mod rules;
+//! The game server. Browsers hold one WebSocket each, ask for the parts of the
+//! map they can see, and send what the player wants to do. The server owns the
+//! world and decides the result.
+mod db;
 
 use axum::{
     Router,
-    extract::{
-        State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
-    },
+    extract::{State, ws::{Message, WebSocket, WebSocketUpgrade}},
     response::IntoResponse,
     routing::get,
 };
-use boat::{Boat, ClientMsg, Effect};
-use config::Config;
-use data::{BoatData, PlayerData, Port};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
-use sqlx::Row;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
+use game::{Mode, Out, Rules, TICKS_PER_SECOND, World};
+use serde::Deserialize;
+use serde_json::json;
+use sqlx::sqlite::SqlitePool;
 use std::collections::HashMap;
-use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tower_http::services::{ServeDir, ServeFile};
 
-/// Boat codes: no look-alikes (O/0, I/1), same as the front end.
-const LETTERS: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-/// Sent down a connection's queue to close it.
-const CLOSE: &str = "\u{0}close";
+/// No look-alikes (O/0, I/1), so codes are easy to read out loud.
+const LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const MAX_CHUNKS_PER_REQUEST: usize = 64;
+const MAX_SEED_LETTERS: usize = 40;
 
+/// What a browser can ask for besides the things a world handles (game::Ask).
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Ask {
+    Hello { token: String },
+    New { seed: String, mode: Mode },
+    Open { code: String },
+    Chunks { list: Vec<(i32, i32)> },
+    Find { item: u8, x: i32, y: i32 },
+    Map,
+    Leave,
+}
+
+/// What goes down one browser's connection.
+enum Post { Send(Out), Close }
+
+struct Seat {
+    conn: u64,
+    post: mpsc::Sender<Post>,
+    /// Their connection couldn't keep up and missed something.
+    behind: bool,
+}
+
+/// A world with people in it.
+struct Room { code: String, world: World, seats: HashMap<i64, Seat> }
+
+impl Room {
+    /// Delivers whatever the world has to say. Never waits: anyone who falls
+    /// behind is sent the whole world again once their connection recovers.
+    fn deliver(&mut self) {
+        for (id, seat) in &mut self.seats {
+            if seat.behind && seat.post.capacity() > QUEUE / 2 {
+                seat.behind = false;
+                self.world.enter(*id, &self.code);
+            }
+        }
+        for (to, out) in std::mem::take(&mut self.world.mail) {
+            for (id, seat) in &mut self.seats {
+                if to.is_some_and(|t| t != *id) || seat.behind { continue; }
+                let copy = match &out { Out::Text(t) => Out::Text(t.clone()), Out::Bytes(b) => Out::Bytes(b.clone()) };
+                if seat.post.try_send(Post::Send(copy)).is_err() { seat.behind = true; }
+            }
+        }
+    }
+}
+
+const QUEUE: usize = 2048;
+type SharedRoom = Arc<Mutex<Room>>;
 struct App {
     db: SqlitePool,
-    cfg: Config,
-    client_cfg: Value,
-    boats: StdMutex<HashMap<String, Arc<Mutex<Boat>>>>,
-    /// Who is connected right now: player id -> (boat code, connection id).
-    online: StdMutex<HashMap<i64, (String, u64)>>,
-    saves: mpsc::UnboundedSender<Save>,
+    rules: Rules,
+    /// Worlds someone is in. Lock this before a room, never after.
+    rooms: Mutex<HashMap<String, SharedRoom>>,
     conns: AtomicU64,
-    dev: bool,
-    http: reqwest::Client,
 }
 type Shared = Arc<App>;
 
-enum Save {
-    Player(i64, String),
-    Boat(String, String),
-}
+fn setting(name: &str, default: &str) -> String { std::env::var(name).unwrap_or_else(|_| default.into()) }
 
 #[tokio::main]
 async fn main() {
-    let dev = std::env::var("REELCHILL_DEV").is_ok_and(|v| v == "1");
-    let cfg = Config::load("game.json");
-
-    let opts = SqliteConnectOptions::from_str("sqlite://reelchill.db").unwrap().create_if_missing(true);
-    let db = SqlitePool::connect_with(opts).await.unwrap();
-    sqlx::raw_sql(include_str!("../schema.sql")).execute(&db).await.unwrap();
-
-    let (saves, save_rx) = mpsc::unbounded_channel();
-    tokio::spawn(saver(db.clone(), save_rx));
-
-    let app: Shared = Arc::new(App {
-        client_cfg: cfg.for_client(),
-        cfg,
-        db,
-        boats: StdMutex::new(HashMap::new()),
-        online: StdMutex::new(HashMap::new()),
-        saves,
-        conns: AtomicU64::new(0),
-        dev,
-        http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap(),
-    });
+    let file = setting("GAME_RULES", "game.json");
+    let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("Couldn't read {file}: {e}. Run this from the project folder."));
+    let rules = Rules::parse(&text).unwrap_or_else(|e| panic!("{file} has a mistake in it: {e}"));
+    let db = db::open(&setting("GAME_DB", "game.db")).await.expect("couldn't open the database");
+    let app: Shared = Arc::new(App { db, rules, rooms: Default::default(), conns: AtomicU64::new(0) });
 
     tokio::spawn(save_loop(app.clone()));
-    tokio::spawn(weather_loop(app.clone()));
-    tokio::spawn(shutdown(app.clone()));
 
-    // In production the server also hands out the built front end (client/dist).
-    let dist = std::env::var("REELCHILL_DIST").unwrap_or_else(|_| "../client/dist".into());
-    let site = ServeDir::new(&dist).fallback(ServeFile::new(format!("{dist}/index.html")));
-    let router = Router::new().route("/ws", get(ws_handler)).fallback_service(site).with_state(app);
-
-    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());
-    let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await.unwrap();
-    println!("Reel Chill server on http://{host}:{port} (WebSocket at /ws){}", if dev { " [dev mode]" } else { "" });
-    axum::serve(listener, router).await.unwrap();
+    let site = setting("GAME_SITE", "client/dist");
+    let files = ServeDir::new(&site).fallback(ServeFile::new(format!("{site}/index.html")));
+    let router = Router::new().route("/ws", get(ws)).fallback_service(files).with_state(app.clone());
+    let address = format!("{}:{}", setting("HOST", "127.0.0.1"), setting("PORT", "3000"));
+    let listener = tokio::net::TcpListener::bind(&address).await.unwrap_or_else(|e| panic!("Couldn't use {address}: {e}"));
+    println!("Server running on http://{address}");
+    tokio::select! {
+        result = axum::serve(listener, router) => result.unwrap(),
+        _ = stop_signal() => {
+            println!("Saving...");
+            save_all(&app).await;
+        }
+    }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(app): State<Shared>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| connection(socket, app))
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).unwrap();
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn connection(socket: WebSocket, app: Shared) {
+// ---- keeping worlds running and saved
+
+/// Runs a world's ticks for as long as anyone is in it.
+async fn run_room(app: Shared, room: SharedRoom) {
+    let mut tick = tokio::time::interval(Duration::from_millis(1000 / TICKS_PER_SECOND));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let mut r = room.lock().await;
+        if r.seats.is_empty() { return; }
+        r.world.step(&app.rules);
+        r.deliver();
+    }
+}
+
+async fn save(app: &App, room: &SharedRoom) -> bool {
+    // Copy it out first, so the factory keeps running while the disk is busy.
+    let (code, copy) = {
+        let mut r = room.lock().await;
+        if !r.world.unsaved { return true; }
+        r.world.unsaved = false;
+        (r.code.clone(), r.world.save())
+    };
+    if let Err(e) = db::save(&app.db, &code, &copy).await {
+        eprintln!("Couldn't save world {code}: {e}");
+        room.lock().await.world.unsaved = true;
+        return false;
+    }
+    true
+}
+
+async fn save_all(app: &App) {
+    // Holding the list means nobody can leave, save and reopen a world halfway through.
+    let rooms = app.rooms.lock().await;
+    for room in rooms.values() { save(app, room).await; }
+}
+
+async fn save_loop(app: Shared) {
+    let mut every = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        every.tick().await;
+        save_all(&app).await;
+    }
+}
+
+// ---- players coming and going
+
+async fn new_world(app: &App, player: i64, seed: &str, mode: Mode) -> Result<String, String> {
+    let mut seed: String = seed.trim().chars().take(MAX_SEED_LETTERS).collect();
+    if seed.is_empty() { seed = (rand::random::<u32>()).to_string(); }
+    let mode = if mode == Mode::Creative { "creative" } else { "story" };
+    for _ in 0..20 {
+        let code: String = (0..6).map(|_| LETTERS[(rand::random::<u32>() as usize) % LETTERS.len()] as char).collect();
+        if db::new_world(&app.db, &code, player, &seed, mode).await.map_err(broken)? { return Ok(code); }
+    }
+    Err("Couldn't make a world. Try again.".into())
+}
+
+fn broken(e: sqlx::Error) -> String {
+    eprintln!("Database error: {e}");
+    "The server had a problem. Try again in a moment.".into()
+}
+
+async fn enter(app: &Shared, player: i64, code: &str, conn: u64, post: mpsc::Sender<Post>) -> Result<SharedRoom, String> {
+    let code = code.trim().to_uppercase();
+    let row = db::world(&app.db, &code, player).await.map_err(broken)?.ok_or(format!("You don't have a world called {code}."))?;
+    let mut rooms = app.rooms.lock().await;
+    let (room, first) = match rooms.get(&code) {
+        Some(r) => (r.clone(), false),
+        None => {
+            let save = db::load(&app.db, &code, row.old_map).await.map_err(broken)?;
+            let mode = if row.mode == "creative" { Mode::Creative } else { Mode::Story };
+            let world = World::new(&app.rules, &row.seed, mode, save);
+            let r = Arc::new(Mutex::new(Room { code: code.clone(), world, seats: HashMap::new() }));
+            rooms.insert(code.clone(), r.clone());
+            (r, true)
+        }
+    };
+    let mut r = room.lock().await;
+    // Open in another tab? That one stops and this one carries on.
+    if let Some(old) = r.seats.insert(player, Seat { conn, post, behind: false }) {
+        let _ = old.post.try_send(Post::Send(Out::Text(json!({ "type": "moved" }).to_string())));
+        let _ = old.post.try_send(Post::Close);
+    }
+    r.world.enter(player, &code);
+    r.deliver();
+    drop(r);
+    if first { tokio::spawn(run_room(app.clone(), room.clone())); }
+    Ok(room)
+}
+
+async fn leave(app: &App, room: &SharedRoom, player: i64, conn: u64) {
+    let mut rooms = app.rooms.lock().await;
+    if room.lock().await.seats.get(&player).is_none_or(|s| s.conn != conn) { return; }
+    let saved = save(app, room).await;
+    let mut r = room.lock().await;
+    if r.seats.len() == 1 && !saved { return; } // keep it in memory so saving can be tried again
+    r.seats.remove(&player);
+    r.world.exit(player);
+    if r.seats.is_empty() { rooms.remove(&r.code); }
+}
+
+// ---- one browser
+
+async fn ws(upgrade: WebSocketUpgrade, State(app): State<Shared>) -> impl IntoResponse {
+    upgrade.max_message_size(64 * 1024).on_upgrade(move |socket| browser(socket, app))
+}
+
+async fn browser(socket: WebSocket, app: Shared) {
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (out, mut queue) = mpsc::channel::<Post>(QUEUE);
     let writer = tokio::spawn(async move {
-        while let Some(text) = rx.recv().await {
-            if text == CLOSE || sink.send(Message::Text(text.into())).await.is_err() {
-                break;
-            }
+        while let Some(msg) = queue.recv().await {
+            let msg = match msg {
+                Post::Send(Out::Text(t)) => Message::Text(t.into()),
+                Post::Send(Out::Bytes(b)) => Message::Binary(b.into()),
+                Post::Close => break,
+            };
+            if sink.send(msg).await.is_err() { break; }
         }
         let _ = sink.close().await;
     });
 
-    // The first message has to say who this is and where they want to go.
-    let hello = loop {
-        match stream.next().await {
-            Some(Ok(Message::Text(text))) => break serde_json::from_str::<ClientMsg>(&text).ok(),
-            Some(Ok(_)) => continue,
-            _ => return,
-        }
-    };
-    let Some(ClientMsg::Hello { token, boat, create }) = hello else { return };
     let conn = app.conns.fetch_add(1, Ordering::Relaxed) + 1;
-    let (pid, boat) = match board(&app, &token, boat, create, conn, tx.clone()).await {
-        Ok(joined) => joined,
-        Err(text) => {
-            let _ = tx.send(json!({ "type": "error", "text": text }).to_string());
-            let _ = tx.send(CLOSE.into());
-            let _ = writer.await;
-            return;
-        }
-    };
-
+    let mut player = None;
+    let mut inside: Option<SharedRoom> = None;
     while let Some(Ok(msg)) = stream.next().await {
         let Message::Text(text) = msg else { continue };
-        let Ok(msg) = serde_json::from_str::<ClientMsg>(&text) else { continue };
-        let mut b = boat.lock().await;
-        if b.members.get(&pid).is_none_or(|m| m.conn != conn) {
-            break; // this tab was replaced by a newer one
-        }
-        let effects = b.handle(&app.cfg, pid, msg, app.dev);
-        drop(b);
-        run(&app, &boat, effects);
-    }
-
-    // Gone: save their progress and free the seat.
-    let mut b = boat.lock().await;
-    if let Some(player) = b.remove(&app.cfg, pid, Some(conn)) {
-        save_player(&app, pid, &player);
-    }
-    {
-        let mut online = app.online.lock().unwrap();
-        if online.get(&pid).is_some_and(|(_, c)| *c == conn) {
-            online.remove(&pid);
+        let Ok(ask) = serde_json::from_str::<Ask>(&text) else {
+            // Not for the server itself, so it's for the world they're in.
+            if let (Some(room), Some(id), Ok(ask)) = (&inside, player, serde_json::from_str::<game::Ask>(&text)) {
+                let mut r = room.lock().await;
+                if r.seats.get(&id).is_some_and(|s| s.conn == conn) {
+                    r.world.handle(&app.rules, id, ask);
+                    r.deliver();
+                }
+            }
+            continue;
+        };
+        if let Err(problem) = answer(&app, ask, conn, &out, &mut player, &mut inside).await {
+            if out.send(Post::Send(Out::Text(json!({ "type": "error", "text": problem }).to_string()))).await.is_err() { break; }
         }
     }
-    close_if_empty(&app, &mut b);
-    drop(b);
-    let _ = tx.send(CLOSE.into());
+    if let (Some(room), Some(id)) = (&inside, player) { leave(&app, room, id, conn).await; }
+    drop(out);
     let _ = writer.await;
 }
 
-/// Puts a player on a boat: theirs, a friend's (by code) or a brand new one.
-async fn board(
-    app: &Shared,
-    token: &str,
-    code: Option<String>,
-    create: bool,
-    conn: u64,
-    tx: mpsc::UnboundedSender<String>,
-) -> Result<(i64, Arc<Mutex<Boat>>), String> {
-    let valid = (16..=64).contains(&token.len()) && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    if !valid {
-        return Err("Your browser sent a broken player id. Try clearing this site's data.".into());
-    }
-    let (pid, mut player) = load_player(app, token).await?;
-
-    // Work out where they're going before touching anything else.
-    let wanted = code.map(|c| c.trim().to_uppercase()).filter(|c| !c.is_empty());
-    let mut target = None;
-    if let Some(code) = &wanted {
-        if code.len() != 6 || !code.chars().all(|c| LETTERS.contains(c)) {
-            return Err("Boat codes are 6 letters and numbers.".into());
+async fn answer(app: &Shared, ask: Ask, conn: u64, out: &mpsc::Sender<Post>, player: &mut Option<i64>, inside: &mut Option<SharedRoom>) -> Result<(), String> {
+    let text = |v: serde_json::Value| Post::Send(Out::Text(v.to_string()));
+    if let Ask::Hello { token } = &ask {
+        if player.is_some() { return Ok(()); }
+        if !(16..=64).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("Your browser sent a broken player id. Clear this site's data and reload.".into());
         }
-        target = Some(load_boat(app, code).await?.ok_or(format!("There's no boat with the code {code}."))?);
+        let id = db::player(&app.db, token).await.map_err(broken)?;
+        *player = Some(id);
+        let worlds = db::worlds(&app.db, id).await.map_err(broken)?;
+        let _ = out.send(text(json!({ "type": "hello", "rules": app.rules, "worlds": worlds }))).await;
+        return Ok(());
     }
+    let Some(id) = *player else { return Ok(()) };
+    let far = |x: i32, y: i32| x.unsigned_abs().max(y.unsigned_abs()) > worldgen::EDGE as u32;
 
-    // Already playing in another tab? Close that one and carry on with its progress.
-    let previous = app.online.lock().unwrap().get(&pid).cloned();
-    if let Some((old_code, _)) = previous {
-        let old = app.boats.lock().unwrap().get(&old_code).cloned();
-        if let Some(old) = old {
-            let mut b = old.lock().await;
-            if let Some(m) = b.members.get(&pid) {
-                m.send(json!({ "type": "kicked", "text": "Reel Chill was opened in another tab, so this one stopped." }));
-                let _ = m.tx.send(CLOSE.into());
-            }
-            if let Some(fresh) = b.remove(&app.cfg, pid, None) {
-                player = fresh;
-            }
-            close_if_empty(app, &mut b);
+    match ask {
+        Ask::New { .. } | Ask::Open { .. } | Ask::Leave => {
+            if let Some(old) = inside.take() { leave(app, &old, id, conn).await; }
+            let code = match ask {
+                Ask::New { seed, mode } => new_world(app, id, &seed, mode).await?,
+                Ask::Open { code } => code,
+                _ => {
+                    let worlds = db::worlds(&app.db, id).await.map_err(broken)?;
+                    let _ = out.send(text(json!({ "type": "worlds", "worlds": worlds }))).await;
+                    return Ok(());
+                }
+            };
+            *inside = Some(enter(app, id, &code, conn, out.clone()).await?);
         }
-    }
-
-    if target.is_none() && !create {
-        if let Some(last) = player.last_boat.clone() {
-            target = load_boat(app, &last).await?;
-        }
-    }
-    let boat = match target {
-        Some(boat) => boat,
-        None => new_boat(app, pid).await?,
-    };
-
-    let b = boat.lock().await;
-    if b.closed {
-        // It was saved and dropped while we waited; load it again.
-        let code = b.code.clone();
-        drop(b);
-        let boat = load_boat(app, &code).await?.ok_or("That boat just sank. Try again.")?;
-        return finish_boarding(app, pid, player, boat, conn, tx).await;
-    }
-    drop(b);
-    finish_boarding(app, pid, player, boat, conn, tx).await
-}
-
-async fn finish_boarding(
-    app: &Shared,
-    pid: i64,
-    player: PlayerData,
-    boat: Arc<Mutex<Boat>>,
-    conn: u64,
-    tx: mpsc::UnboundedSender<String>,
-) -> Result<(i64, Arc<Mutex<Boat>>), String> {
-    let mut b = boat.lock().await;
-    let Some(seat) = b.free_seat(app.cfg.boat_seats) else {
-        save_player(app, pid, &player);
-        return Err(format!("Boat {} is full ({} aboard).", b.code, app.cfg.boat_seats));
-    };
-    b.add(pid, conn, tx, player, seat);
-    b.welcome(&app.cfg, pid, &app.client_cfg, app.dev);
-    b.broadcast_tasks(&app.cfg);
-    app.online.lock().unwrap().insert(pid, (b.code.clone(), conn));
-    let needs_weather = b.data.port.is_some() && b.weather_at.is_none();
-    drop(b);
-    if needs_weather {
-        run(app, &boat, vec![Effect::CheckWeather]);
-    }
-    Ok((pid, boat))
-}
-
-// ---- the database
-
-async fn load_player(app: &Shared, token: &str) -> Result<(i64, PlayerData), String> {
-    let row = sqlx::query("SELECT id, data FROM players WHERE token = ?")
-        .bind(token)
-        .fetch_optional(&app.db)
-        .await
-        .map_err(|e| format!("Database error: {e}"))?;
-    if let Some(row) = row {
-        let data: String = row.get("data");
-        return Ok((row.get("id"), serde_json::from_str(&data).unwrap_or_default()));
-    }
-    let player = PlayerData::default();
-    let now = data::now_ms() as i64;
-    let done = sqlx::query("INSERT INTO players (token, data, created_at, updated_at) VALUES (?, ?, ?, ?)")
-        .bind(token)
-        .bind(serde_json::to_string(&player).unwrap())
-        .bind(now)
-        .bind(now)
-        .execute(&app.db)
-        .await
-        .map_err(|e| format!("Database error: {e}"))?;
-    Ok((done.last_insert_rowid(), player))
-}
-
-/// The boat with this code, from memory or the database. None if it doesn't exist.
-async fn load_boat(app: &Shared, code: &str) -> Result<Option<Arc<Mutex<Boat>>>, String> {
-    if let Some(b) = app.boats.lock().unwrap().get(code) {
-        return Ok(Some(b.clone()));
-    }
-    let row = sqlx::query("SELECT owner_id, style, data FROM boats WHERE code = ?")
-        .bind(code)
-        .fetch_optional(&app.db)
-        .await
-        .map_err(|e| format!("Database error: {e}"))?;
-    let Some(row) = row else { return Ok(None) };
-    let data: String = row.get("data");
-    let boat = Boat::new(code.to_string(), row.get("owner_id"), row.get("style"), serde_json::from_str(&data).unwrap_or_default());
-    // Someone else may have loaded it at the same moment; keep theirs if so.
-    let mut boats = app.boats.lock().unwrap();
-    Ok(Some(boats.entry(code.to_string()).or_insert_with(|| Arc::new(Mutex::new(boat))).clone()))
-}
-
-async fn new_boat(app: &Shared, owner: i64) -> Result<Arc<Mutex<Boat>>, String> {
-    let letters: Vec<char> = LETTERS.chars().collect();
-    for _ in 0..20 {
-        let code: String = (0..6).map(|_| *rules::pick(&letters)).collect();
-        let now = data::now_ms() as i64;
-        let made = sqlx::query("INSERT OR IGNORE INTO boats (code, owner_id, style, data, created_at, updated_at) VALUES (?, ?, 'classic', ?, ?, ?)")
-            .bind(&code)
-            .bind(owner)
-            .bind(serde_json::to_string(&BoatData::default()).unwrap())
-            .bind(now)
-            .bind(now)
-            .execute(&app.db)
-            .await
-            .map_err(|e| format!("Database error: {e}"))?;
-        if made.rows_affected() == 1 {
-            return load_boat(app, &code).await?.ok_or_else(|| "Couldn't make a boat.".into());
-        }
-    }
-    Err("Couldn't find a free boat code. Try again.".into())
-}
-
-fn save_player(app: &Shared, pid: i64, player: &PlayerData) {
-    let _ = app.saves.send(Save::Player(pid, serde_json::to_string(player).unwrap()));
-}
-
-/// The last one off saves the boat and takes it out of memory.
-fn close_if_empty(app: &Shared, b: &mut Boat) {
-    if !b.members.is_empty() || b.closed {
-        return;
-    }
-    b.closed = true;
-    let _ = app.saves.send(Save::Boat(b.code.clone(), serde_json::to_string(&b.data).unwrap()));
-    app.boats.lock().unwrap().remove(&b.code);
-}
-
-/// Writes saves one at a time, in order, so a newer save never loses to an older one.
-async fn saver(db: SqlitePool, mut rx: mpsc::UnboundedReceiver<Save>) {
-    while let Some(job) = rx.recv().await {
-        let now = data::now_ms() as i64;
-        let result = match &job {
-            Save::Player(id, json) => sqlx::query("UPDATE players SET data = ?, updated_at = ? WHERE id = ?")
-                .bind(json)
-                .bind(now)
-                .bind(id)
-                .execute(&db)
-                .await,
-            Save::Boat(code, json) => sqlx::query("UPDATE boats SET data = ?, updated_at = ? WHERE code = ?")
-                .bind(json)
-                .bind(now)
-                .bind(code)
-                .execute(&db)
-                .await,
-        };
-        if let Err(e) = result {
-            eprintln!("Couldn't save: {e}");
-        }
-    }
-}
-
-fn all_boats(app: &Shared) -> Vec<Arc<Mutex<Boat>>> {
-    app.boats.lock().unwrap().values().cloned().collect()
-}
-
-/// Every 10 seconds, write whatever changed.
-async fn save_loop(app: Shared) {
-    let mut tick = tokio::time::interval(Duration::from_secs(10));
-    loop {
-        tick.tick().await;
-        for boat in all_boats(&app) {
-            let mut b = boat.lock().await;
-            for (id, m) in b.members.iter_mut().filter(|(_, m)| m.dirty) {
-                m.dirty = false;
-                save_player(&app, *id, &m.player);
-            }
-            if b.dirty {
-                b.dirty = false;
-                let _ = app.saves.send(Save::Boat(b.code.clone(), serde_json::to_string(&b.data).unwrap()));
+        Ask::Chunks { mut list } => {
+            let Some(room) = inside else { return Ok(()) };
+            list.truncate(MAX_CHUNKS_PER_REQUEST);
+            let edge = worldgen::EDGE / worldgen::CHUNK;
+            list.retain(|c| c.0.unsigned_abs().max(c.1.unsigned_abs()) <= edge as u32);
+            let seed = room.lock().await.world.seed;
+            // Generating is pure number crunching, so it's done off to the side.
+            let made = tokio::task::spawn_blocking(move || {
+                list.into_iter().map(|(cx, cy)| (cx, cy, worldgen::chunk_bytes(seed, cx, cy))).collect::<Vec<_>>()
+            }).await.map_err(|_| "Couldn't draw that part of the map.")?;
+            for (cx, cy, mut tiles) in made {
+                let mut msg = Vec::with_capacity(9 + tiles.len());
+                msg.push(1u8);
+                msg.extend(cx.to_le_bytes());
+                msg.extend(cy.to_le_bytes());
+                // Hold the world while this is queued, so no change can slip in between.
+                let r = room.lock().await;
+                r.world.clear_dug(cx, cy, &mut tiles);
+                msg.extend(tiles);
+                let queued = out.try_send(Post::Send(Out::Bytes(msg))).is_ok();
+                drop(r);
+                if !queued { return Err("Your connection is too slow to keep up. Try zooming in.".into()); }
             }
         }
-    }
-}
-
-/// Ctrl+C: save everyone straight away, then stop.
-async fn shutdown(app: Shared) {
-    let _ = tokio::signal::ctrl_c().await;
-    println!("\nSaving everyone before stopping...");
-    for boat in all_boats(&app) {
-        let b = boat.lock().await;
-        for (id, m) in &b.members {
-            let _ = sqlx::query("UPDATE players SET data = ? WHERE id = ?")
-                .bind(serde_json::to_string(&m.player).unwrap())
-                .bind(id)
-                .execute(&app.db)
-                .await;
+        Ask::Map => {
+            let Some(room) = inside else { return Ok(()) };
+            let seed = room.lock().await.world.seed;
+            let dots = tokio::task::spawn_blocking(move || worldgen::overview(seed)).await.map_err(|_| "Couldn't draw the map.")?;
+            let mut msg = Vec::with_capacity(1 + dots.len());
+            msg.push(3u8);
+            msg.extend(dots);
+            let _ = out.send(Post::Send(Out::Bytes(msg))).await;
         }
-        let _ = sqlx::query("UPDATE boats SET data = ? WHERE code = ?")
-            .bind(serde_json::to_string(&b.data).unwrap())
-            .bind(&b.code)
-            .execute(&app.db)
-            .await;
-    }
-    std::process::exit(0);
-}
-
-// ---- timers and the weather
-
-fn run(app: &Shared, boat: &Arc<Mutex<Boat>>, effects: Vec<Effect>) {
-    for effect in effects {
-        let (app, boat) = (app.clone(), boat.clone());
-        tokio::spawn(async move {
-            let sleep = |s: f64| tokio::time::sleep(Duration::from_secs_f64(s.max(0.0)));
-            match effect {
-                Effect::Bite { player, line, after } => {
-                    sleep(after).await;
-                    let more = boat.lock().await.bite(&app.cfg, player, line);
-                    run(&app, &boat, more);
-                }
-                Effect::Timeout { player, line, after } => {
-                    sleep(after).await;
-                    boat.lock().await.timeout(&app.cfg, player, line);
-                }
-                Effect::BossExpire { id, after } => {
-                    sleep(after).await;
-                    boat.lock().await.boss_expire(id);
-                }
-                Effect::BossTicks { id } => loop {
-                    sleep(0.25).await;
-                    if !boat.lock().await.boss_tick(&app.cfg, id) {
-                        break;
-                    }
-                },
-                Effect::Surface { after } => {
-                    sleep(after).await;
-                    let more = boat.lock().await.surface(&app.cfg);
-                    run(&app, &boat, more);
-                }
-                Effect::FindPort { city } => {
-                    let port = find_port(&app.http, &city).await;
-                    let more = boat.lock().await.port_found(port);
-                    run(&app, &boat, more);
-                }
-                Effect::CheckWeather => {
-                    let port = boat.lock().await.data.port.clone();
-                    let Some(port) = port else { return };
-                    match is_raining(&app.http, &port).await {
-                        Ok(raining) => boat.lock().await.weather_result(raining),
-                        Err(e) => eprintln!("Weather check for {} failed: {e}", port.name),
-                    }
-                }
-            }
-        });
-    }
-}
-
-/// Once a minute: refresh old weather, and give the boss its chance to surface.
-async fn weather_loop(app: Shared) {
-    let mut tick = tokio::time::interval(Duration::from_secs(app.cfg.boss.check_every.max(5)));
-    loop {
-        tick.tick().await;
-        for boat in all_boats(&app) {
-            let mut b = boat.lock().await;
-            let mut effects = vec![];
-            let stale = b.weather_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15 * 60));
-            if b.data.port.is_some() && stale {
-                b.weather_at = Some(std::time::Instant::now()); // don't ask again while this one is out
-                effects.push(Effect::CheckWeather);
-            }
-            effects.extend(b.boss_chance(&app.cfg));
-            drop(b);
-            run(&app, &boat, effects);
+        Ask::Find { item, x, y } if !far(x, y) && worldgen::item::FOUND.contains(&item) => {
+            let Some(room) = inside else { return Ok(()) };
+            let (seed, gone) = {
+                let w = &room.lock().await.world;
+                let gone: std::collections::HashSet<_> = w.dug.iter().filter(|c| *c.1 == 0).map(|c| *c.0).collect();
+                (w.seed, gone)
+            };
+            let found = tokio::task::spawn_blocking(move || worldgen::nearest(seed, x, y, item, 40, |x, y| gone.contains(&(x, y)))).await.ok().flatten();
+            let _ = out.send(text(json!({ "type": "found", "item": item, "at": found }))).await;
         }
+        _ => {}
     }
-}
-
-fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-// Real rain at the boat's home port, from the free Open-Meteo service. Only the
-// city name is sent. (Open-Meteo asks commercial apps to use a paid plan.)
-async fn find_port(http: &reqwest::Client, city: &str) -> Result<Port, String> {
-    let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=1&name={}", encode(city));
-    let data: Value = http.get(url).send().await.map_err(|_| "The weather service did not answer.")?.json().await.map_err(|_| "The weather service sent something odd.")?;
-    let hit = &data["results"][0];
-    let (Some(lat), Some(lon), Some(name)) = (hit["latitude"].as_f64(), hit["longitude"].as_f64(), hit["name"].as_str()) else {
-        return Err("No city found with that name.".into());
-    };
-    let region = hit["admin1"].as_str().or(hit["country"].as_str()).unwrap_or("");
-    Ok(Port { name: format!("{name}, {region}"), lat, lon })
-}
-
-async fn is_raining(http: &reqwest::Client, port: &Port) -> Result<bool, String> {
-    let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}&current=precipitation,weather_code",
-        port.lat, port.lon
-    );
-    let data: Value = http.get(url).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
-    let code = data["current"]["weather_code"].as_i64().unwrap_or(0); // 51-67 drizzle and rain, 80-82 showers, 95+ storms
-    let wet = data["current"]["precipitation"].as_f64().unwrap_or(0.0) > 0.0;
-    Ok(wet || (51..=67).contains(&code) || (80..=82).contains(&code) || code >= 95)
+    Ok(())
 }

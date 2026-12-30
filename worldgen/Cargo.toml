@@ -1,0 +1,7 @@
+[package]
+name = "worldgen"
+version = "0.1.0"
+edition = "2021"
+
+# No dependencies on purpose: the same code runs on the server and in the preview.
+[dependencies]

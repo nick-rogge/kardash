@@ -1,11 +1,8 @@
-# Rust build output
-server/target/
-
-# Node
+target/
 node_modules/
 dist/
-
-# Local database and secrets
+dist-preview/
+client/src/game.wasm
 *.db
 *.db-*
 .env
